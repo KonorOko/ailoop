@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Engine-level integration tests for `AntiLoop`. The unit-style tests
 //! in `anti_loop.rs` itself would call hooks directly, which cannot
 //! catch a regression where the engine stops invoking the right hook on

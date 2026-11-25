@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! The capability-tag approval gate must cover tools that start
 //! deferred (registered but not in the initial active set) and are
 //! activated mid-run via `ctx.tools().activate(...)` — the

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `ailoop-openai` against a real Azure OpenAI resource, through
 //! [`OpenAIClient::azure_from_env`]. Costs a few tokens per run.
 //!

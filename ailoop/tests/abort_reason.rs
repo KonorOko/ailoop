@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Each [`AbortReason`] variant is produced by the scenario it names,
 //! observed through the public `Conversation` surface. Aborts are `Ok`,
 //! so every test unwraps the outcome and matches the typed reason —

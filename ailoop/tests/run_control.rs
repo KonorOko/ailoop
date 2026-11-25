@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `RunControl` inbox: messages pushed from outside a run enter it
 //! when a turn closes — after the turn's tool results, in the same user
 //! message — keep the run going when the model was about to stop, and

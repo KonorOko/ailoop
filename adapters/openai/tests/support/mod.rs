@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A minimal HTTP/1.1 server for the adapter's tests. It records every
 //! request and answers from a per-path queue of scripted replies, which
 //! lets a test stream SSE, send error statuses with headers, or drop the

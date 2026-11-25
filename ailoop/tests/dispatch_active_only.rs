@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! The engine only runs tools in the run's active set. A deferred tool
 //! the model names without activating it, or a tool removed by
 //! `capabilities`, gets an in-band "not found" error result and

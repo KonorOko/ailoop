@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A run that ends in `Err` rolls the conversation history back, but
 //! the steps it completed before failing (including tools that already
 //! ran) travel in `RunError::partial_messages`, and `on_run_error`

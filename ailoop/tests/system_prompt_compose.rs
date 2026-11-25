@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for how the internal `SystemPromptMiddleware`
 //! composes the builder's system prompt with one written by a user
 //! middleware. The internal middleware runs *after* user middlewares

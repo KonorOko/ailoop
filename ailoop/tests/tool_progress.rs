@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `ToolContext::progress`: updates a running tool reports reach the
 //! stream as `ToolProgress` chunks with the call's id, before its
 //! result, without entering the history; stale or excess updates are

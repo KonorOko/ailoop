@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! What compacting costs: the `usage` on `StreamChunk::HistoryCompacted`
 //! and its share of the run's total, at each point a run compacts, on
 //! success and on failure, and through a sub-agent.

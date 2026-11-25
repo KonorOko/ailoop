@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `tool_concurrency`: consecutive calls to `concurrency_safe` tools run
 //! together, up to the limit; any other call runs alone as a barrier.
 //! Gates still run one call at a time in the model's order before the

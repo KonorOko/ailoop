@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A failed run tells what went wrong at the provider through
 //! `RunError::provider_kind`, without downcasting the adapter's error.
 

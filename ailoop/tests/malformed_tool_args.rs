@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A tool call whose arguments are not valid JSON (typically cut off by
 //! `max_tokens`) must never run. The engine records the call with `{}`,
 //! answers it with an error `tool_result`, skips every tool hook and

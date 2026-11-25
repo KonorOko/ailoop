@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for `Sanitize`. Each test drives `run_chat` /
 //! `Conversation::run` end-to-end so the assertions exercise the real
 //! middleware chain (including the `_mut` ordering contract Sanitize

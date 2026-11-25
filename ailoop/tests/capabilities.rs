@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use ailoop::{Conversation, ToolTag, ailoop_tool};
 use ailoop_core::{ChatRequest, CompletionModel, StreamChunk};
 use futures::stream::BoxStream;

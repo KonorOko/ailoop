@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use ailoop::{
     CacheControl, ContinueDecision, FinishReason, Inbound, RunConfig, RunControl, RunErrorInfo,
     RunFinishedInfo, RunId, RunStartInfo, StepId, StepInfo, SystemBlock, SystemPrompt,

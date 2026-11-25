@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::collections::{BTreeMap, HashMap};
 
 use ailoop::{Tool, ToolJsonType, ailoop_tool};

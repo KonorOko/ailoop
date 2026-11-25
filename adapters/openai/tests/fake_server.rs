@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! End-to-end tests against a fake HTTP server: requests go through
 //! reqwest, SSE parsing and the state machine exactly as in production.
 

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `ChatMiddleware::on_turn_end` continuation hook: a completion gate
 //! that sends the model back to work stays inside one run — continuous
 //! iterations, accumulated usage, a single `RunFinished`, and the

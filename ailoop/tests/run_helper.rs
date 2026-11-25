@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for `Conversation::run` — the non-streaming
 //! convenience built on top of `Conversation::stream`. These tests pin
 //! the contract documented on `RunOutcome`: aborts surface as a finish

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A run that ends in `Err` still reports what it spent:
 //! `RunError::usage` and the `usage` passed to `on_run_error` hold the
 //! run's finished turns plus the usage tools reported (sub-agents

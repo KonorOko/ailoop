@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `RunControl::cancel_tool`: one tool call is stopped and the run goes
 //! on. What the model sees depends on when the cancel lands (before the
 //! call's turn, during its `before` hooks, or while it runs), sibling

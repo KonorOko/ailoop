@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Compaction against the real Anthropic API.
 //!
 //! Requires `ANTHROPIC_API_KEY`, from the environment or a `.env` file.
