@@ -330,7 +330,6 @@ async fn run_finished_chunk(
 /// ran). The step's results are stored, the run's messages committed,
 /// and the abort hooks fired. Returns the chunks to yield, with
 /// `RunFinished` last.
-#[allow(clippy::too_many_arguments)]
 async fn abort_step(
     guard: &RunGuard,
     step_id: &StepId,
@@ -838,7 +837,10 @@ pub async fn run_chat<'a, M: CompletionModel>(
 /// and tool reports) as it happens; `SubAgentTool` passes its own
 /// `ToolContext::usage_sink` here. `ledger`, for a resumed run, records
 /// what becomes of each call of the resumed step.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Conversation lends each field separately so history is borrowed mutably next to model and tools"
+)]
 pub(crate) fn run_with_history<'a, M: CompletionModel>(
     model: &'a M,
     history: &'a mut History,

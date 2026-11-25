@@ -5,8 +5,6 @@
 //! lets a test stream SSE, send error statuses with headers, or drop the
 //! connection in the middle of a body. One request per connection.
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
