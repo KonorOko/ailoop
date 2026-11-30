@@ -176,7 +176,8 @@ pub trait ToolDyn: Send + Sync {
 /// It does not apply to the run timeout
 /// ([`RunConfig::timeout`](ailoop_core::RunConfig::timeout)): when the
 /// run times out the engine never waits and drops the call as with
-/// [`Race`](Self::Race).
+/// [`Race`](Self::Race), even one it was already waiting for after a
+/// cancellation.
 ///
 /// A dropped run stream cannot wait for anything either: dropping it
 /// drops every call still running. A tool that must never be left half

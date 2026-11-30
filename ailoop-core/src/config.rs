@@ -87,7 +87,11 @@ pub struct RunConfig {
     /// External cancellation handle. Calling `cancel()` from another
     /// task aborts the in-flight run at the next await boundary, with
     /// the same persistence discipline as the timeout (partial
-    /// `tools_result` preserved, `on_run_finished` fired). Pass
+    /// `tools_result` preserved, `on_run_finished` fired). Running tool
+    /// calls with `CancelPolicy::Await` are waited for first and keep
+    /// what they return; the others are dropped. If
+    /// [`Self::timeout`] elapses during that wait, it wins: the calls
+    /// still running are dropped and the run ends on the timeout. Pass
     /// `parent.child_token()` if you want to cancel this run without
     /// affecting siblings sharing the parent.
     pub cancellation: Option<CancellationToken>,

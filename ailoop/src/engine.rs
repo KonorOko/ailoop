@@ -28,13 +28,25 @@ type EngineStream<'a, E> = BoxStream<'a, Result<StreamChunk, RunError<E>>>;
 
 type AbortFuture = Pin<Box<dyn Future<Output = AbortReason> + Send>>;
 
+/// A run's timeout: the instant it elapses and the configured duration.
+type Deadline = Option<(tokio::time::Instant, Duration)>;
+
+/// Resolves with [`AbortReason::Timeout`] once `deadline` passes; never
+/// without one.
+async fn run_timeout(deadline: Deadline) -> AbortReason {
+    match deadline {
+        Some((at, d)) => {
+            tokio::time::sleep_until(at).await;
+            AbortReason::Timeout(d)
+        }
+        None => std::future::pending::<AbortReason>().await,
+    }
+}
+
 /// Builds the abort future that resolves with an [`AbortReason`] when the
-/// configured timeout elapses or the [`CancellationToken`] is fired.
+/// run's `deadline` passes or the [`CancellationToken`] is fired.
 /// Resolves to a never-completing future when neither is configured.
-fn build_abort_future(
-    timeout: Option<Duration>,
-    cancellation: Option<CancellationToken>,
-) -> AbortFuture {
+fn build_abort_future(deadline: Deadline, cancellation: Option<CancellationToken>) -> AbortFuture {
     Box::pin(async move {
         let cancel_fut = async move {
             match cancellation {
@@ -45,15 +57,7 @@ fn build_abort_future(
                 None => std::future::pending::<AbortReason>().await,
             }
         };
-        let timer_fut = async move {
-            match timeout {
-                Some(d) => {
-                    tokio::time::sleep(d).await;
-                    AbortReason::Timeout(d)
-                }
-                None => std::future::pending::<AbortReason>().await,
-            }
-        };
+        let timer_fut = run_timeout(deadline);
         // Cancel takes priority on simultaneous fire so callers can rely
         // on `AbortReason::Cancelled` in a configured race.
         tokio::select! {
@@ -517,7 +521,8 @@ fn stopped_by_cancel_tool(
 }
 
 /// The `ToolResult` chunk of a call, with `cancelled` set for a call
-/// `RunControl::cancel_tool` stopped.
+/// `RunControl::cancel_tool` stopped or an `Await` call the run's
+/// cancellation waited for.
 fn tool_result_chunk(
     run_id: &RunId,
     step_id: &StepId,
@@ -969,10 +974,8 @@ fn run_engine<'a, M: CompletionModel>(
         // the timeout elapses or the cancellation token fires; until
         // then it is `pending`, so wrapping any await with
         // `race_abort(_, &mut abort_fut)` is a no-op on the happy path.
-        let mut abort_fut: AbortFuture = build_abort_future(
-            config.timeout,
-            config.cancellation.clone(),
-        );
+        let deadline: Deadline = config.timeout.map(|d| (tokio::time::Instant::now() + d, d));
+        let mut abort_fut: AbortFuture = build_abort_future(deadline, config.cancellation.clone());
         // Fires `on_run_dropped` if the caller drops the stream before
         // every middleware got its closing hook.
         let guard = RunGuard::new(
@@ -1592,9 +1595,9 @@ fn run_engine<'a, M: CompletionModel>(
 
                 // Phase 2: run the calls that passed, together. Each
                 // call's own token stops just that call: its future is
-                // dropped even if the tool ignores the token. A run abort
-                // fires those tokens too, but `race_abort` checks the
-                // run's abort first.
+                // dropped even if the tool ignores the token. The run's
+                // cancellation fires them all and the batch runs on, so
+                // `Await` calls are waited for until the timeout passes.
                 //
                 // With a `RunControl`, a call to a backgroundable tool
                 // runs in a task of its own instead, with a token not
@@ -1718,23 +1721,29 @@ fn run_engine<'a, M: CompletionModel>(
                 // each output carries its slot index.
                 let mut outputs = Vec::new();
                 let batch_end = {
-                    let mut batch = std::pin::pin!(race_abort(
+                    let mut batch = std::pin::pin!(
                         futures::stream::iter(runs).buffer_unordered(concurrency).for_each(|output| {
                             outputs.push(output);
                             std::future::ready(())
-                        }),
-                        &mut abort_fut,
-                    ));
+                        })
+                    );
+                    let mut timeout = std::pin::pin!(run_timeout(deadline));
+                    let mut cancelled = false;
                     loop {
                         // `yield` stays outside `select!`: the stream macro
                         // does not rewrite it inside another macro.
                         let event = tokio::select! {
                             biased;
-                            outputs = &mut batch => BatchEvent::Done(outputs),
+                            reason = &mut abort_fut, if !cancelled => BatchEvent::Abort(reason),
+                            reason = &mut timeout, if cancelled => BatchEvent::Abort(reason),
+                            () = &mut batch => BatchEvent::Done,
                             Some(update) = progress_rx.recv() => BatchEvent::Progress(update),
                         };
                         match event {
-                            BatchEvent::Done(end) => break end,
+                            BatchEvent::Abort(AbortReason::Cancelled) => cancelled = true,
+                            BatchEvent::Abort(reason) => break Err(reason),
+                            BatchEvent::Done if cancelled => break Err(AbortReason::Cancelled),
+                            BatchEvent::Done => break Ok(()),
                             BatchEvent::Progress((call_id, _)) if !running.contains(&call_id) => {}
                             BatchEvent::Progress((call_id, progress)) => {
                                 let mut chunk = StreamChunk::tool_progress(
@@ -1918,7 +1927,7 @@ fn run_engine<'a, M: CompletionModel>(
                     let answer = match call {
                         PendingCall::Rejected { id, content } => Some((id, content, false)),
                         PendingCall::Run { id, .. }
-                            if call_tokens.get(&id).is_some_and(CancellationToken::is_cancelled) =>
+                            if call_tokens.get(&id).is_some_and(|token| stopped_by_cancel_tool(token, &tool_cancellation)) =>
                         {
                             Some((id, cancelled_before_run(), true))
                         }
@@ -1931,6 +1940,28 @@ fn run_engine<'a, M: CompletionModel>(
                         yield chunk;
                         tools_result.push(UserBlock::tool_result(id, content));
                     }
+                }
+                if let Some(reason) = (&mut abort_fut).now_or_never() {
+                    let unanswered: Vec<PendingCall> = {
+                        let answered: HashSet<&str> = tools_result
+                            .iter()
+                            .filter_map(|block| match block {
+                                UserBlock::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                                _ => None,
+                            })
+                            .collect();
+                        step_calls
+                            .iter()
+                            .filter(|(id, ..)| !answered.contains(id.as_str()))
+                            .map(|(id, name, args)| PendingCall::Run { id: id.clone(), name: name.clone(), args: args.clone() })
+                            .collect()
+                    };
+                    let chunks = abort_step(
+                        &guard, &step_id, reason, usage_run + delegated.total(),
+                        &mut run_msgs, tools_result, unanswered,
+                    ).await;
+                    for chunk in chunks { yield chunk; }
+                    return;
                 }
                 let mut answered: HashMap<String, ToolResultContent> = tools_result
                     .into_iter()
@@ -2266,24 +2297,28 @@ const PROGRESS_BUFFER: usize = 64;
 
 /// How a call of a batch ended.
 enum CallOutput {
-    /// `RunControl::cancel_tool` stopped it before the tool was invoked.
+    /// `RunControl::cancel_tool` or the run's cancellation stopped it
+    /// before the tool was invoked.
     NotStarted,
-    /// `RunControl::cancel_tool` stopped it while the tool ran.
+    /// `RunControl::cancel_tool` or the run's cancellation stopped it
+    /// while the tool ran.
     Cancelled,
     /// `RunControl::background_tool` moved it; it runs on without the
     /// run.
     Moved,
     /// The tool returned.
     Finished(Result<ToolResultContent, ToolRegistryError>),
-    /// `RunControl::cancel_tool` fired its token while the tool ran,
-    /// and the tool, with `CancelPolicy::Await`, returned this after.
+    /// `RunControl::cancel_tool` or the run's cancellation fired its
+    /// token while the tool ran, and the tool, with
+    /// `CancelPolicy::Await`, returned this after.
     Awaited(Result<ToolResultContent, ToolRegistryError>),
 }
 
-/// What a batch in flight produced next: its results, or a progress
-/// update from one of its calls.
-enum BatchEvent<T> {
-    Done(T),
+/// What a batch in flight produced next: the end of its calls, the
+/// run's abort, or a progress update from one of its calls.
+enum BatchEvent {
+    Done,
+    Abort(AbortReason),
     Progress((String, ToolProgress)),
 }
 
@@ -2324,8 +2359,9 @@ enum Slot {
         /// before it returned answers it as stopped while running
         /// rather than as not run.
         started: bool,
-        /// `RunControl::cancel_tool` stopped it, and `content` is the
-        /// result it got for that.
+        /// `RunControl::cancel_tool` stopped it, or the run's
+        /// cancellation waited for it (`CancelPolicy::Await`), and
+        /// `content` is the result it got for that.
         cancelled: bool,
     },
 }
@@ -2410,8 +2446,9 @@ enum PendingCall {
     },
     /// Stopped by `RunControl::cancel_tool`, and answered with
     /// `content`: the engine's cancellation error or, with
-    /// `CancelPolicy::Await`, what the tool returned. Its `ToolResult`
-    /// chunk has `cancelled` set.
+    /// `CancelPolicy::Await`, what the tool returned; or an `Await`
+    /// call the run's cancellation waited for, with what it returned.
+    /// Its `ToolResult` chunk has `cancelled` set.
     Cancelled {
         id: String,
         content: ToolResultContent,
