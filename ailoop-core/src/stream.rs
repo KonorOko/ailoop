@@ -358,11 +358,13 @@ pub enum StreamChunk {
         /// The tool's name, as on the call's `ToolCallStarted`.
         name: String,
         /// The result, after the run's `on_after_tool_call_mut` hooks.
-        /// An error result when the call was cancelled (`cancelled`)
-        /// or the tool failed.
+        /// An error result when the tool failed, or when the call was
+        /// cancelled (`cancelled`) and the tool was not waited for.
         content: ToolResultContent,
-        /// The call was stopped by
-        /// [`crate::RunControl::cancel_background_tool`].
+        /// [`crate::RunControl::cancel_background_tool`] fired the
+        /// call's token before the tool returned. With
+        /// `CancelPolicy::Await`, `content` is what the tool returned
+        /// after that; otherwise it is the cancellation error.
         cancelled: bool,
     },
 }

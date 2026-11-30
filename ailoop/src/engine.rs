@@ -1644,13 +1644,15 @@ fn run_engine<'a, M: CompletionModel>(
                                 started[index].store(true, Ordering::Relaxed);
                                 if let Some(ledger) = &record { ledger.started(id); }
                                 let control = task.control.clone();
-                                let (key, on_moved) = control
-                                    .register_background(id.clone(), ctx.cancellation().clone());
+                                let task_token = ctx.cancellation().clone();
+                                let (key, on_moved) = control.register_background(id.clone(), task_token.clone());
+                                let mut joined = tokio::spawn(task.run(ctx, key));
                                 // Whatever ends this wait (a result, a move,
                                 // `cancel_tool`, the run's abort dropping it),
                                 // the engine lets go of the call here.
-                                let _release = ReleaseOnDrop { control: &control, key, call_id: id, moved: moved_calls };
-                                let mut joined = tokio::spawn(task.run(ctx, key));
+                                let _release = ReleaseOnDrop {
+                                    control: &control, key, call_id: id, moved: moved_calls, task: joined.abort_handle(),
+                                };
                                 let moved = async {
                                     // An error means the call finished
                                     // (or was let go of) unmoved.
@@ -1661,13 +1663,12 @@ fn run_engine<'a, M: CompletionModel>(
                                 let output = tokio::select! {
                                     biased;
                                     _ = moved => CallOutput::Moved,
+                                    _ = token.cancelled(), if awaits => {
+                                        task_token.cancel();
+                                        joined_output(joined.await, CallOutput::Awaited)
+                                    }
                                     _ = token.cancelled() => CallOutput::Cancelled,
-                                    joined = &mut joined => match joined {
-                                        Ok(Some(content)) => CallOutput::Finished(Ok(content)),
-                                        Ok(None) => CallOutput::Moved,
-                                        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                                        Err(_) => CallOutput::Cancelled,
-                                    },
+                                    joined = &mut joined => joined_output(joined, CallOutput::Finished),
                                 };
                                 (index, output)
                             }.boxed());
@@ -2124,12 +2125,15 @@ impl Drop for CloseOnDrop {
 }
 
 /// Lets go of a backgroundable call when the engine stops waiting for
-/// it, recording it in `moved` if it was moved by then.
+/// it, recording it in `moved` if it was moved by then. A call it lets
+/// go of unmoved has its task aborted, dropping the tool even when its
+/// `CancelPolicy::Await` would have it waited for.
 struct ReleaseOnDrop<'a> {
     control: &'a RunControl,
     key: u64,
     call_id: &'a String,
     moved: &'a std::sync::Mutex<HashSet<String>>,
+    task: tokio::task::AbortHandle,
 }
 
 impl Drop for ReleaseOnDrop<'_> {
@@ -2139,7 +2143,24 @@ impl Drop for ReleaseOnDrop<'_> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(self.call_id.clone());
+        } else {
+            self.task.abort();
         }
+    }
+}
+
+/// The output of a call whose task the engine joined while not moved:
+/// `wrap` holds what the tool returned, a task that returned nothing
+/// was moved, and a panic in the tool reaches the run.
+fn joined_output(
+    joined: Result<Option<ToolResultContent>, tokio::task::JoinError>,
+    wrap: fn(Result<ToolResultContent, ToolRegistryError>) -> CallOutput,
+) -> CallOutput {
+    match joined {
+        Ok(Some(content)) => wrap(Ok(content)),
+        Ok(None) => CallOutput::Moved,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => CallOutput::Cancelled,
     }
 }
 
@@ -2159,21 +2180,33 @@ impl BackgroundTask {
     /// Runs the tool, tracked under `key`. Returns its result when the
     /// engine is waiting for it; once the call is moved, delivers the
     /// result itself and returns `None`.
+    ///
+    /// When its token fires before the tool returns, the call is
+    /// cancelled: with `CancelPolicy::Await` the tool is still waited
+    /// for and its result kept, otherwise it is dropped and the result
+    /// is [`cancelled_in_background`].
     async fn run(self, ctx: ToolContext, key: u64) -> Option<ToolResultContent> {
         let token = ctx.cancellation().clone();
-        let (content, cancelled, panic) = tokio::select! {
-            biased;
-            _ = token.cancelled() => (cancelled_in_background(), true, None),
-            output = std::panic::AssertUnwindSafe(self.tool.call(self.args.clone(), &ctx)).catch_unwind() => {
-                match output {
-                    Ok(content) => (content, false, None),
-                    Err(panic) => (
-                        ToolResultContent::error("Tool panicked while running in the background"),
-                        false,
-                        Some(panic),
-                    ),
-                }
+        let awaits = matches!(self.tool.cancel_policy(), CancelPolicy::Await);
+        let (output, cancelled) = {
+            let mut call = std::pin::pin!(
+                std::panic::AssertUnwindSafe(self.tool.call(self.args.clone(), &ctx))
+                    .catch_unwind()
+            );
+            tokio::select! {
+                biased;
+                _ = token.cancelled(), if awaits => (Some(call.await), true),
+                _ = token.cancelled() => (None, true),
+                output = &mut call => (Some(output), false),
             }
+        };
+        let (content, panic) = match output {
+            None => (cancelled_in_background(), None),
+            Some(Ok(content)) => (content, None),
+            Some(Err(panic)) => (
+                ToolResultContent::error("Tool panicked while running in the background"),
+                Some(panic),
+            ),
         };
         match self.control.finish_background(key) {
             BackgroundEnd::Engine => {
