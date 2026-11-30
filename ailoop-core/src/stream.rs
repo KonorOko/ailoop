@@ -209,7 +209,9 @@ pub enum StreamChunk {
     /// so each call of a step gets exactly one `ToolResult`. A call
     /// that had already returned when the run aborted keeps its result,
     /// without the `after` hooks it had not reached (see
-    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]).
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]). A call
+    /// stopped by [`crate::RunControl::cancel_tool`] gets its
+    /// `ToolResult` with `cancelled` set.
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.
@@ -221,6 +223,12 @@ pub enum StreamChunk {
         /// Tool reply, with `is_error` preserved for the next provider
         /// turn.
         content: ToolResultContent,
+        /// The call was cancelled by [`crate::RunControl::cancel_tool`]
+        /// before its result was recorded. With
+        /// `CancelPolicy::Await`, `content` is what the tool returned
+        /// after its cancellation; otherwise it is the engine's
+        /// cancellation error.
+        cancelled: bool,
     },
     /// Engine has finished the run. Emitted exactly once per run,
     /// even on aborts and middleware terminations.
@@ -392,7 +400,7 @@ impl StreamChunk {
         }
     }
 
-    /// Build a [`StreamChunk::ToolResult`].
+    /// Build a [`StreamChunk::ToolResult`] with `cancelled` unset.
     pub fn tool_result(
         run_id: RunId,
         step_id: StepId,
@@ -404,6 +412,24 @@ impl StreamChunk {
             step_id,
             call_id: call_id.into(),
             content,
+            cancelled: false,
+        }
+    }
+
+    /// Build a [`StreamChunk::ToolResult`] for a call cancelled by
+    /// [`crate::RunControl::cancel_tool`] (`cancelled` set).
+    pub fn cancelled_tool_result(
+        run_id: RunId,
+        step_id: StepId,
+        call_id: impl Into<String>,
+        content: ToolResultContent,
+    ) -> Self {
+        Self::ToolResult {
+            run_id,
+            step_id,
+            call_id: call_id.into(),
+            content,
+            cancelled: true,
         }
     }
 
