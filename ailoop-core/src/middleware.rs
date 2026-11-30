@@ -144,14 +144,14 @@ pub trait ChatMiddleware: Send + Sync {
     /// consistent close, unless the run fails ([`Self::on_run_error`])
     /// or its stream is dropped first ([`Self::on_run_dropped`]).
     /// `run.new_messages` covers everything the engine added to history
-    /// this run. When the run was aborted mid-step,
-    /// every `tool_use` in it still has its `tool_result`: completed
-    /// calls keep theirs (without going through the `after` hooks they
-    /// had not reached; see [`Self::on_after_tool_call_mut`]), the rest
-    /// get a synthesized error, which tells
-    /// a call stopped while it ran (`"the run was aborted (<reason>)
-    /// while it ran; it may have partly completed"`) from one that never
-    /// started (`"Tool not run: the run was aborted (<reason>)"`).
+    /// this run. When the run was aborted mid-step, every `tool_use` in
+    /// it still has its `tool_result`: completed calls keep theirs
+    /// (without going through the `after` hooks they had not reached;
+    /// see [`Self::on_after_tool_call_mut`]), the rest get a synthesized
+    /// error, which tells a call stopped while it ran (`"the run was
+    /// aborted (<reason>) while it ran; it may have partly completed"`)
+    /// from one that never started (`"Tool not run: the run was aborted
+    /// (<reason>)"`).
     ///
     /// [`StreamChunk::RunFinished`]: crate::StreamChunk::RunFinished
     async fn on_run_finished(&self, run: &RunFinishedInfo<'_>) {}
