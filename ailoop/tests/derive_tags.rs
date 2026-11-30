@@ -70,3 +70,18 @@ fn derive_sets_backgroundable_only_when_asked() {
     assert!(!ReadFile.backgroundable());
     assert!(!LongJob.concurrency_safe());
 }
+
+#[ailoop_tool(description = "apply a migration", cancel_await)]
+async fn migrate(target: String) -> String {
+    target
+}
+
+#[test]
+fn derive_sets_cancel_await_only_when_asked() {
+    use ailoop::{CancelPolicy, ToolDyn};
+    assert_eq!(Migrate.cancel_policy(), CancelPolicy::Await);
+    assert_eq!(<Migrate as Tool>::CANCEL_POLICY, CancelPolicy::Await);
+    assert_eq!(LongJob.cancel_policy(), CancelPolicy::Race);
+    assert!(!Migrate.backgroundable());
+    assert!(!Migrate.concurrency_safe());
+}

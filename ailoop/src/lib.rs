@@ -114,8 +114,8 @@ pub use async_trait::async_trait;
 // namespaces (one is a trait, one is a macro), so both can be brought
 // into scope by `use ailoop::*;` without conflict.
 pub use ailoop_tools::{
-    ProgressSink, TimeoutTool, Tool, ToolActivation, ToolActivationError, ToolContext, ToolDyn,
-    ToolJsonType, ToolRegistry, ToolRegistryError, UsageSink,
+    CancelPolicy, ProgressSink, TimeoutTool, Tool, ToolActivation, ToolActivationError,
+    ToolContext, ToolDyn, ToolJsonType, ToolRegistry, ToolRegistryError, UsageSink,
 };
 pub use anti_loop::{AntiLoop, TextPredicate};
 pub use conversation::{
