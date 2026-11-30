@@ -1698,20 +1698,22 @@ async fn await_tool_on_the_task_path_records_what_it_returned_after_cancel_tool(
 }
 
 /// A run cancelled while the engine waits for an `Await` call on the
-/// task path drops the call as before: its tool does not finish, and
-/// nothing reaches the callback.
+/// task path that `cancel_tool` stopped: the engine keeps waiting, the
+/// call keeps what the tool returned, marked cancelled, without the
+/// `after` hooks, and nothing reaches the callback.
 #[tokio::test(start_paused = true)]
-async fn run_abort_while_awaiting_on_the_task_path_drops_the_call() {
+async fn run_cancel_while_awaiting_on_the_task_path_keeps_waiting() {
     let control = RunControl::new();
     let saver = Arc::new(Saver::new("saver", Duration::from_secs(30)));
     let mut registry = ToolRegistry::new();
     registry.register(saver.clone()).unwrap();
     let model = ScriptedModel::new([tool_calls_turn(&[("t1", "saver")]), text_turn("done")]);
     let (background, mut results) = callback();
+    let after = Arc::new(After::default());
     let closes = Arc::new(Closes::default());
     let run_token = CancellationToken::new();
     let mut cfg = config(&control, background);
-    cfg.middlewares = vec![closes.clone()];
+    cfg.middlewares = vec![after.clone(), closes.clone()];
     cfg.cancellation = Some(run_token.clone());
     let canceller = {
         let (control, saver, run_token) = (control.clone(), saver.clone(), run_token.clone());
@@ -1725,13 +1727,15 @@ async fn run_abort_while_awaiting_on_the_task_path_drops_the_call() {
     let chunks = collect(&model, &registry, cfg).await;
     canceller.await.unwrap();
 
-    let (reason, _) = finish(&chunks);
+    let (reason, new_messages) = finish(&chunks);
     assert_eq!(reason, FinishReason::Aborted(AbortReason::Cancelled));
-    assert!(result_of(&chunks, "t1").is_error);
-    assert!(!cancelled_of(&chunks, "t1"));
+    assert!(saver.finished());
+    assert_eq!(result_of(&chunks, "t1").as_text(), Some("saver saved"));
+    assert!(cancelled_of(&chunks, "t1"));
+    assert_eq!(user_texts(&new_messages), ["result t1: saver saved"]);
+    assert!(after.0.lock().unwrap().is_empty());
     assert_eq!(closes.0.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_secs(120)).await;
-    assert!(!saver.finished(), "the dropped tool does not run on");
     assert!(results.try_recv().is_err());
     assert!(!control.background_tool("t1") && !control.cancel_background_tool("t1"));
 }

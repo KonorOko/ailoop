@@ -147,7 +147,8 @@ pub trait ChatMiddleware: Send + Sync {
     /// this run. When the run was aborted mid-step, every `tool_use` in
     /// it still has its `tool_result`: completed calls keep theirs
     /// (without going through the `after` hooks they had not reached;
-    /// see [`Self::on_after_tool_call_mut`]), the rest get a synthesized
+    /// see [`Self::on_after_tool_call_mut`]), as do `CancelPolicy::Await`
+    /// calls a cancelled run waited for, and the rest get a synthesized
     /// error, which tells a call stopped while it ran (`"the run was
     /// aborted (<reason>) while it ran; it may have partly completed"`)
     /// from one that never started (`"Tool not run: the run was aborted
@@ -293,9 +294,10 @@ pub trait ChatMiddleware: Send + Sync {
     ///
     /// When the run aborts mid-step (cancellation, timeout), the results
     /// the step keeps do not go through the `after` hooks: a call that
-    /// had returned but whose `after` hooks had not run yet is recorded
-    /// as it returned, and the call whose `after` hooks the abort lands
-    /// in keeps the content it had at that moment.
+    /// had returned but whose `after` hooks had not run yet, or a
+    /// `CancelPolicy::Await` call the run's cancellation waited for, is
+    /// recorded as it returned, and the call whose `after` hooks the
+    /// abort lands in keeps the content it had at that moment.
     async fn on_after_tool_call(
         &self,
         call: &ToolCallInfo,
@@ -312,7 +314,8 @@ pub trait ChatMiddleware: Send + Sync {
     ///
     /// When the run aborts mid-step (cancellation, timeout), the results
     /// the step keeps skip this hook: a call that had returned but whose
-    /// `after` hooks had not run yet reaches history and its
+    /// `after` hooks had not run yet, or a `CancelPolicy::Await` call the
+    /// run's cancellation waited for, reaches history and its
     /// `StreamChunk::ToolResult` untransformed, and the call whose
     /// `after` hooks the abort lands in keeps the content it had at that
     /// moment, possibly only partly transformed. A transform that must

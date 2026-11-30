@@ -91,14 +91,12 @@ impl ToolDyn for Hang {
 /// A non-idempotent edit with `CancelPolicy::Await`: writes the first
 /// half to `file`, signals `started`, waits for its token, signals
 /// `saw_cancel`, then writes the second half and reports the edit
-/// applied. With `stall`, it never gets to the second half once
-/// cancelled.
+/// applied.
 #[derive(Default)]
 struct Edit {
     started: Notify,
     saw_cancel: Notify,
     file: Arc<Mutex<String>>,
-    stall: bool,
 }
 
 #[async_trait::async_trait]
@@ -117,9 +115,6 @@ impl ToolDyn for Edit {
         self.started.notify_one();
         ctx.cancellation().cancelled().await;
         self.saw_cancel.notify_one();
-        if self.stall {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
         self.file.lock().unwrap().push_str(", second half");
         ToolResultContent::text("edit applied")
     }
@@ -743,30 +738,29 @@ impl ChatMiddleware for Closes {
     }
 }
 
-/// A run abort while the engine waits for a cancelled `Await` call (the
-/// tool has seen its token) still drops it: the call is answered as aborted while running, not
-/// marked cancelled, and each middleware gets one closing hook.
+/// A run cancellation while the engine waits for an `Await` call that
+/// `cancel_tool` stopped: the engine keeps waiting, the call keeps what
+/// the tool returned, marked cancelled, the run ends aborted by the
+/// cancellation, and each middleware gets one closing hook.
 #[tokio::test]
-async fn run_abort_while_awaiting_a_cancelled_call_drops_it() {
+async fn run_cancel_while_awaiting_a_cancelled_call_keeps_waiting() {
     let control = RunControl::new();
-    let edit = Arc::new(Edit {
-        stall: true,
-        ..Edit::default()
-    });
+    let slow = Arc::new(Slow::new(Some(Duration::from_millis(100)), true));
     let mut registry = ToolRegistry::new();
-    registry.register(edit.clone()).unwrap();
-    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "edit")]), text_turn("done")]);
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
     let caller = CancellationToken::new();
+    let hooks = Arc::new(Hooks::default());
     let closes = Arc::new(Closes::default());
-    let mut config = config(&control, vec![closes.clone()]);
+    let mut config = config(&control, vec![hooks.clone(), closes.clone()]);
     config.cancellation = Some(caller.clone());
 
     let canceller = {
-        let (control, caller, edit) = (control.clone(), caller.clone(), edit.clone());
+        let (control, caller, slow) = (control.clone(), caller.clone(), slow.clone());
         tokio::spawn(async move {
-            edit.started.notified().await;
+            slow.started.notified().await;
             assert!(control.cancel_tool("t1"));
-            edit.saw_cancel.notified().await;
+            slow.saw_cancel.notified().await;
             caller.cancel();
         })
     };
@@ -777,16 +771,12 @@ async fn run_abort_while_awaiting_a_cancelled_call_drops_it() {
         finish_reason(&chunks),
         FinishReason::Aborted(AbortReason::Cancelled)
     );
-    assert_eq!(*edit.file.lock().unwrap(), "first half");
-    let content = result_of(&chunks, "t1");
-    assert!(content.is_error);
-    assert!(
-        content
-            .as_text()
-            .is_some_and(|text| text.contains("while it ran")),
-        "{content:?}"
-    );
-    assert!(!cancelled_of(&chunks, "t1"));
+    assert!(slow.finished.load(Ordering::SeqCst));
+    assert_error(result_of(&chunks, "t1"), REAL_FAILURE);
+    assert!(cancelled_of(&chunks, "t1"));
+    assert_eq!(count_results(&chunks, "t1"), 1);
+    assert_eq!(committed_results(&chunks), pairs(&[("t1", REAL_FAILURE)]));
+    assert!(hooks.after.lock().unwrap().is_empty());
     assert_eq!(closes.count.load(Ordering::SeqCst), 1);
 }
 

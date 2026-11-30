@@ -209,9 +209,12 @@ pub enum StreamChunk {
     /// so each call of a step gets exactly one `ToolResult`. A call
     /// that had already returned when the run aborted keeps its result,
     /// without the `after` hooks it had not reached (see
-    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]). A call
-    /// stopped by [`crate::RunControl::cancel_tool`] gets its
-    /// `ToolResult` with `cancelled` set.
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]); so does a
+    /// running call with `CancelPolicy::Await` that a run cancelled
+    /// through [`crate::RunConfig::cancellation`] waited for, with what
+    /// it returned. A call stopped by [`crate::RunControl::cancel_tool`],
+    /// and such an awaited call, gets its `ToolResult` with `cancelled`
+    /// set.
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.
@@ -223,11 +226,14 @@ pub enum StreamChunk {
         /// Tool reply, with `is_error` preserved for the next provider
         /// turn.
         content: ToolResultContent,
-        /// The call was cancelled by [`crate::RunControl::cancel_tool`]
-        /// before its result was recorded. With
+        /// The call was cancelled before its result was recorded: by
+        /// [`crate::RunControl::cancel_tool`], or, with
+        /// `CancelPolicy::Await`, by the run's cancellation
+        /// ([`crate::RunConfig::cancellation`]) while it ran. With
         /// `CancelPolicy::Await`, `content` is what the tool returned
         /// after its cancellation; otherwise it is the engine's
-        /// cancellation error.
+        /// cancellation error. Unset for the other calls of an aborted
+        /// run.
         cancelled: bool,
     },
     /// Engine has finished the run. Emitted exactly once per run,
@@ -419,7 +425,8 @@ impl StreamChunk {
     }
 
     /// Build a [`StreamChunk::ToolResult`] for a call cancelled by
-    /// [`crate::RunControl::cancel_tool`] (`cancelled` set).
+    /// [`crate::RunControl::cancel_tool`], or a `CancelPolicy::Await`
+    /// call the run's cancellation waited for (`cancelled` set).
     pub fn cancelled_tool_result(
         run_id: RunId,
         step_id: StepId,
