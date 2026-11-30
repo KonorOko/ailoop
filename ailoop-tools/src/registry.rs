@@ -59,6 +59,10 @@ pub trait Tool: Send + Sync + Sized {
     /// sets it to `true`.
     const BACKGROUNDABLE: bool = false;
 
+    /// See [`ToolDyn::cancel_policy`]. `#[ailoop_tool(cancel_await)]`
+    /// sets it to [`CancelPolicy::Await`].
+    const CANCEL_POLICY: CancelPolicy = CancelPolicy::Race;
+
     /// Argument struct deserialized from the model's JSON `input`.
     type Args: for<'a> serde::Deserialize<'a> + Send;
     /// Successful return value. Serialized back as the tool result;
@@ -152,6 +156,41 @@ pub trait ToolDyn: Send + Sync {
     fn backgroundable(&self) -> bool {
         false
     }
+
+    /// What the engine does with a running call to this tool when the
+    /// call is cancelled. Defaults to [`CancelPolicy::Race`]; see
+    /// [`CancelPolicy`] for which cancellations it covers.
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Race
+    }
+}
+
+/// What the engine does with a running tool call when that call is
+/// cancelled, as reported by [`ToolDyn::cancel_policy`].
+///
+/// The policy applies to
+/// [`RunControl::cancel_tool`](ailoop_core::RunControl::cancel_tool),
+/// [`RunControl::cancel_background_tool`](ailoop_core::RunControl::cancel_background_tool)
+/// and cancellation of the whole run through
+/// [`RunConfig::cancellation`](ailoop_core::RunConfig::cancellation).
+/// It does not apply to the run timeout
+/// ([`RunConfig::timeout`](ailoop_core::RunConfig::timeout)): when the
+/// run times out the engine never waits and drops the call as with
+/// [`Race`](Self::Race).
+///
+/// A dropped run stream cannot wait for anything either: dropping it
+/// drops every call still running. A tool that must never be left half
+/// done has to spawn its own task for the work that must finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum CancelPolicy {
+    /// On cancellation the engine drops the call without waiting for it.
+    #[default]
+    Race,
+    /// On cancellation the engine fires the call's cancellation token
+    /// ([`ToolContext::cancellation`]), waits for the call to return,
+    /// and records whatever it returns as the call's result.
+    Await,
 }
 
 #[async_trait::async_trait]
@@ -166,6 +205,10 @@ impl<T: Tool> ToolDyn for T {
 
     fn backgroundable(&self) -> bool {
         T::BACKGROUNDABLE
+    }
+
+    fn cancel_policy(&self) -> CancelPolicy {
+        T::CANCEL_POLICY
     }
 
     fn tool_definition(&self) -> ToolDefinition {

@@ -70,3 +70,36 @@ fn derive_sets_backgroundable_only_when_asked() {
     assert!(!ReadFile.backgroundable());
     assert!(!LongJob.concurrency_safe());
 }
+
+#[ailoop_tool(description = "apply a migration", cancel_await)]
+async fn migrate(target: String) -> String {
+    target
+}
+
+#[test]
+fn derive_sets_cancel_await_only_when_asked() {
+    use ailoop::{CancelPolicy, ToolDyn};
+    assert_eq!(Migrate.cancel_policy(), CancelPolicy::Await);
+    assert_eq!(<Migrate as Tool>::CANCEL_POLICY, CancelPolicy::Await);
+    assert_eq!(LongJob.cancel_policy(), CancelPolicy::Race);
+    assert!(!Migrate.backgroundable());
+    assert!(!Migrate.concurrency_safe());
+}
+
+#[ailoop_tool(
+    concurrency_safe,
+    cancel_await,
+    backgroundable,
+    description = "all flags"
+)]
+async fn all_flags(x: i32) -> i32 {
+    x
+}
+
+#[test]
+fn cancel_await_combines_with_other_flags_in_any_order() {
+    use ailoop::{CancelPolicy, ToolDyn};
+    assert_eq!(AllFlags.cancel_policy(), CancelPolicy::Await);
+    assert!(AllFlags.backgroundable());
+    assert!(AllFlags.concurrency_safe());
+}
