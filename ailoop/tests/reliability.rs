@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for the per-run timeout and external cancellation
 //! primitives on `RunConfig`. They live alongside the engine tests
 //! because they exercise the abort-signal plumbing through real awaits

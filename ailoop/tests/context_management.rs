@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! In-run context management through the public `Conversation`
 //! surface: the pre-run compaction, compaction between iterations
 //! (`ConversationBuilder::compact_between_iterations`) and recovery from

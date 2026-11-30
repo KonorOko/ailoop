@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use ailoop::{ApprovalMiddleware, Conversation, ToolDecision, ailoop_tool};
 use ailoop_core::{ChatMiddleware, ChatRequest, CompletionModel, StreamChunk, ToolCallInfo};
 use futures::stream::BoxStream;

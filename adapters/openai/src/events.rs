@@ -1,9 +1,3 @@
-// Some wire fields (e.g. `Choice.index`, `ToolCallDelta.kind`) are
-// deserialized but not read by the state machine; they are kept so the
-// shape stays documented and tests can build chunks. Serde's derive does
-// not count toward the dead-code lint.
-#![allow(dead_code)]
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -55,8 +49,6 @@ pub(crate) struct ToolCallDelta {
     pub index: Option<u32>,
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default, rename = "type")]
-    pub kind: Option<String>,
     #[serde(default)]
     pub function: Option<FunctionDelta>,
 }

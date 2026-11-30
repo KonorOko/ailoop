@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration test that drives the engine end-to-end and asserts the
 //! exact sequence of `ChatMiddleware` hook invocations. The unit tests
 //! in `tracing_middleware.rs` call hooks directly, so they cannot catch

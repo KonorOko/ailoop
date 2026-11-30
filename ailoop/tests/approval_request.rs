@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! The approval callback receives an [`ApprovalRequest`] carrying the
 //! call, the tool's tags and the context the model saw on that step,
 //! keyed per run so concurrent runs sharing one middleware never see

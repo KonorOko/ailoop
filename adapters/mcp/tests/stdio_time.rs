@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests against `mcp-server-time` (Python).
 //!
 //! These tests spawn a real MCP server child process via `uvx`, so they

@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for grouped per-tool system-prompt sections —
 //! [`ConversationBuilder::tools_with_prompt_file`] and the underlying
 //! `SystemPromptMiddleware` group-based rendering. These tests verify

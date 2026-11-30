@@ -545,8 +545,8 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
     // the macro routes the engine-supplied `ToolContext` through to
     // the user's function and excludes it from the generated `Args`
     // struct (the model never sees this parameter). When absent, the
-    // generated `Tool::call` still receives a `_ctx: &ToolContext`
-    // (silently ignored) so the trait signature is uniform.
+    // generated `Tool::call` still receives the context, bound to
+    // `_ctx` so the trait signature is uniform.
     let total_inputs = input_fn.sig.inputs.len();
     let takes_ctx = match input_fn.sig.inputs.iter().next_back() {
         Some(syn::FnArg::Typed(pat_type)) => is_tool_context_ref(&pat_type.ty),
@@ -618,6 +618,17 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { #inner_call }
     } else {
         quote! { ::core::result::Result::<_, ::core::convert::Infallible>::Ok(#inner_call) }
+    };
+
+    let ctx_binding = if takes_ctx {
+        format_ident!("ctx")
+    } else {
+        format_ident!("_ctx")
+    };
+    let args_binding = if param_names.is_empty() {
+        format_ident!("_args")
+    } else {
+        format_ident!("args")
     };
 
     let tool_path = ailoop_tool_path();
@@ -704,8 +715,8 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
 
             fn call(
                 &self,
-                args: Self::Args,
-                #[allow(unused_variables)] ctx: &#tool_context_path,
+                #args_binding: Self::Args,
+                #ctx_binding: &#tool_context_path,
             ) -> impl ::core::future::Future<Output = ::core::result::Result<Self::Output, Self::Error>> + Send {
                 async move { #call_body }
             }

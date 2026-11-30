@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `RunControl::background_tool`: a running call to a backgroundable
 //! tool is answered at once with a provisional result and keeps running
 //! outside the run; its real result reaches the run while the run takes

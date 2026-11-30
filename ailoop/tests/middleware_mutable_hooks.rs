@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Integration tests for the `_mut` middleware hooks. The unit tests
 //! in `tracing_middleware.rs` and the lifecycle test in
 //! `middleware_lifecycle.rs` cover the read-only hooks; this file

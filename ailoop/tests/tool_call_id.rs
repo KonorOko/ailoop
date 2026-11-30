@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! Every tool hook receives the provider's call id through
 //! [`ToolCallInfo`], and the tool sees the same id on
 //! [`ToolContext::call_id`]. The ids must match the ones on the

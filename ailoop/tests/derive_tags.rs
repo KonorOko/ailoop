@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use ailoop::{Tool, ToolTag, ailoop_tool};
 
 #[ailoop_tool(description = "fetch a url", tags(ReadOnly, Network))]

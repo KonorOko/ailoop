@@ -84,7 +84,10 @@ use crate::RunConfig;
 ///   `&self`, and drops a run's entries in [`Self::on_run_finished`],
 ///   [`Self::on_run_error`] and [`Self::on_run_dropped`].
 #[async_trait::async_trait]
-#[allow(unused_variables)]
+#[expect(
+    unused_variables,
+    reason = "default hook bodies are no-ops that ignore their arguments"
+)]
 pub trait ChatMiddleware: Send + Sync {
     // chat
     /// Fired once per run before any provider call. Return

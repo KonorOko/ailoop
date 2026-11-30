@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! A run that aborts part-way through a step still answers every tool
 //! call of that step: calls that completed keep their result, and the
 //! calls the abort stopped get an error result plus a `ToolResult`

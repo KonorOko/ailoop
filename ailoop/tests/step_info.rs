@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `StepInfo` tells `on_chat_request` which iteration it is in and the
 //! run's cap.
 

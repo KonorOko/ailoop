@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use ailoop::{Tool, ailoop_tool};
 
 /// Multiplies two numbers together.

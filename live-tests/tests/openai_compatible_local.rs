@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `ailoop-openai` against a real local server (Ollama or LM Studio).
 //! Free: nothing here talks to a paid API unless you point it at one.
 //!

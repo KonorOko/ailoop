@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 //! `ToolDecision::Defer`: a gate suspends the run mid-step instead of
 //! waiting for an approval, the conversation keeps the suspension (in
 //! its snapshot too), and `resume` finishes the step with a decision per
