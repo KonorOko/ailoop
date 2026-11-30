@@ -202,9 +202,19 @@ pub enum StreamChunk {
     /// **after** [`Self::ToolCallFinished`] and before the next
     /// provider turn picks up the result. Also emitted, with an error
     /// reply synthesized by the engine, for every
-    /// [`Self::ToolCallMalformed`], and for every call a run aborted
+    /// [`Self::ToolCallMalformed`], for every call a run aborted
     /// before running (`"Tool not run: the run was aborted (<reason>)"`),
-    /// so each call of a step gets exactly one `ToolResult`.
+    /// and for every call a run aborted while it ran (`"the run was
+    /// aborted (<reason>) while it ran; it may have partly completed"`),
+    /// so each call of a step gets exactly one `ToolResult`. A call
+    /// that had already returned when the run aborted keeps its result,
+    /// without the `after` hooks it had not reached (see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]); so does a
+    /// running call with `CancelPolicy::Await` that a run cancelled
+    /// through [`crate::RunConfig::cancellation`] waited for, with what
+    /// it returned. A call stopped by [`crate::RunControl::cancel_tool`],
+    /// and such an awaited call, gets its `ToolResult` with `cancelled`
+    /// set.
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.
@@ -216,6 +226,15 @@ pub enum StreamChunk {
         /// Tool reply, with `is_error` preserved for the next provider
         /// turn.
         content: ToolResultContent,
+        /// The call was cancelled before its result was recorded: by
+        /// [`crate::RunControl::cancel_tool`], or, with
+        /// `CancelPolicy::Await`, by the run's cancellation
+        /// ([`crate::RunConfig::cancellation`]) while it ran. With
+        /// `CancelPolicy::Await`, `content` is what the tool returned
+        /// after its cancellation; otherwise it is the engine's
+        /// cancellation error. Unset for the other calls of an aborted
+        /// run.
+        cancelled: bool,
     },
     /// Engine has finished the run. Emitted exactly once per run,
     /// even on aborts and middleware terminations.
@@ -345,11 +364,13 @@ pub enum StreamChunk {
         /// The tool's name, as on the call's `ToolCallStarted`.
         name: String,
         /// The result, after the run's `on_after_tool_call_mut` hooks.
-        /// An error result when the call was cancelled (`cancelled`)
-        /// or the tool failed.
+        /// An error result when the tool failed, or when the call was
+        /// cancelled (`cancelled`) and the tool was not waited for.
         content: ToolResultContent,
-        /// The call was stopped by
-        /// [`crate::RunControl::cancel_background_tool`].
+        /// [`crate::RunControl::cancel_background_tool`] fired the
+        /// call's token before the tool returned. With
+        /// `CancelPolicy::Await`, `content` is what the tool returned
+        /// after that; otherwise it is the cancellation error.
         cancelled: bool,
     },
 }
@@ -387,7 +408,7 @@ impl StreamChunk {
         }
     }
 
-    /// Build a [`StreamChunk::ToolResult`].
+    /// Build a [`StreamChunk::ToolResult`] with `cancelled` unset.
     pub fn tool_result(
         run_id: RunId,
         step_id: StepId,
@@ -399,6 +420,25 @@ impl StreamChunk {
             step_id,
             call_id: call_id.into(),
             content,
+            cancelled: false,
+        }
+    }
+
+    /// Build a [`StreamChunk::ToolResult`] for a call cancelled by
+    /// [`crate::RunControl::cancel_tool`], or a `CancelPolicy::Await`
+    /// call the run's cancellation waited for (`cancelled` set).
+    pub fn cancelled_tool_result(
+        run_id: RunId,
+        step_id: StepId,
+        call_id: impl Into<String>,
+        content: ToolResultContent,
+    ) -> Self {
+        Self::ToolResult {
+            run_id,
+            step_id,
+            call_id: call_id.into(),
+            content,
+            cancelled: true,
         }
     }
 
