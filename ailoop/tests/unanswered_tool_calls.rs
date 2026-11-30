@@ -6,13 +6,15 @@
 //! chunk. The history never holds a `tool_use` without its
 //! `tool_result`, so the conversation can go on after the abort.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ailoop::{
     AbortReason, AssistantBlock, CancellationToken, ChatMiddleware, ChatRequest, CompletionModel,
-    Conversation, FinishReason, Message, RunOptions, StreamChunk, ToolCallInfo, ToolDecision,
-    ToolDefinition, ToolResultBlock, ToolResultContent, Usage, UserBlock,
+    Conversation, FinishReason, Message, RunErrorInfo, RunFinishedInfo, RunId, RunOptions,
+    StreamChunk, ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent,
+    Usage, UserBlock,
 };
 use ailoop_core::testing::{ScriptedError, ScriptedModel};
 use ailoop_tools::{ToolContext, ToolDyn};
@@ -67,22 +69,56 @@ impl ToolDyn for Hang {
     }
 }
 
-/// Records the `call_id` of every `ToolResult` chunk.
+/// Records every `ToolResult` chunk and counts the run's closing hooks.
 #[derive(Default)]
-struct ToolResultChunks(Mutex<Vec<String>>);
+struct ToolResultChunks {
+    results: Mutex<Vec<(String, ToolResultContent)>>,
+    closing_hooks: AtomicUsize,
+}
 
 impl ToolResultChunks {
     fn ids(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.results
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn results(&self) -> Vec<(String, ToolResultContent)> {
+        self.results.lock().unwrap().clone()
+    }
+
+    fn closing_hooks(&self) -> usize {
+        self.closing_hooks.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl ChatMiddleware for ToolResultChunks {
     async fn on_chunk(&self, chunk: &StreamChunk) {
-        if let StreamChunk::ToolResult { call_id, .. } = chunk {
-            self.0.lock().unwrap().push(call_id.clone());
+        if let StreamChunk::ToolResult {
+            call_id, content, ..
+        } = chunk
+        {
+            self.results
+                .lock()
+                .unwrap()
+                .push((call_id.clone(), content.clone()));
         }
+    }
+
+    async fn on_run_finished(&self, _: &RunFinishedInfo<'_>) {
+        self.closing_hooks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn on_run_error(&self, _: &RunErrorInfo<'_>) {
+        self.closing_hooks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_run_dropped(&self, _: &RunId) {
+        self.closing_hooks.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -167,6 +203,18 @@ fn check_pairing(messages: &[Message]) -> Result<(), String> {
     Ok(())
 }
 
+fn assert_aborted_while_running(content: &ToolResultContent, reason: &str) {
+    assert!(content.is_error, "a call the abort stopped is an error");
+    assert_eq!(
+        content.blocks,
+        vec![ToolResultBlock::Text {
+            text: format!(
+                "the run was aborted ({reason}) while it ran; it may have partly completed"
+            ),
+        }]
+    );
+}
+
 fn assert_not_run(content: &ToolResultContent, reason: &str) {
     assert!(content.is_error, "a call that did not run is an error");
     assert_eq!(
@@ -200,9 +248,9 @@ async fn timeout_during_first_call_answers_both_calls() {
     let results = tool_results(&outcome.new_messages);
     let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["toolu_a", "toolu_b"]);
-    for (_, content) in &results {
-        assert_not_run(content, &AbortReason::Timeout(timeout).to_string());
-    }
+    let reason = AbortReason::Timeout(timeout).to_string();
+    assert_aborted_while_running(&results[0].1, &reason);
+    assert_not_run(&results[1].1, &reason);
     assert_eq!(chunks.ids(), ["toolu_a", "toolu_b"]);
     check_pairing(chat.messages()).unwrap();
 }
@@ -232,9 +280,8 @@ async fn cancellation_during_first_call_answers_both_calls() {
     let results = tool_results(&outcome.new_messages);
     let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["toolu_a", "toolu_b"]);
-    for (_, content) in &results {
-        assert_not_run(content, "cancelled by caller");
-    }
+    assert_aborted_while_running(&results[0].1, "cancelled by caller");
+    assert_not_run(&results[1].1, "cancelled by caller");
     assert_eq!(chunks.ids(), ["toolu_a", "toolu_b"]);
     check_pairing(chat.messages()).unwrap();
 }
@@ -351,4 +398,302 @@ async fn conversation_continues_after_terminate_mid_step() {
         .await
         .expect("history after the abort is a valid request");
     assert!(matches!(next.finish_reason, FinishReason::EndTurn));
+}
+
+/// Answers at once with `"done"`; may run alongside other calls.
+struct Quick;
+
+#[async_trait]
+impl ToolDyn for Quick {
+    fn name(&self) -> &str {
+        "quick"
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition("quick")
+    }
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+    async fn call(&self, _: Value, _ctx: &ToolContext) -> ToolResultContent {
+        ToolResultContent::text("done")
+    }
+}
+
+/// Works until its token fires and then still finishes, with
+/// `"finished late"`: its result comes only after the abort. With
+/// `cancel` set it cancels that token instead and never returns, so the
+/// run aborts while it is in flight. May run alongside other calls.
+struct Lingers {
+    name: &'static str,
+    cancel: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl ToolDyn for Lingers {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition(self.name)
+    }
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+    async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
+        if let Some(token) = &self.cancel {
+            token.cancel();
+            return std::future::pending().await;
+        }
+        ctx.cancellation().cancelled().await;
+        ToolResultContent::text("finished late")
+    }
+}
+
+fn calls(ids_and_names: &[(&str, &str)]) -> Vec<StreamChunk> {
+    ids_and_names
+        .iter()
+        .map(|(id, name)| call(id, name))
+        .chain(std::iter::once(turn_finished(FinishReason::ToolUse)))
+        .collect()
+}
+
+fn text(content: &ToolResultContent) -> &str {
+    match content.blocks.as_slice() {
+        [ToolResultBlock::Text { text }] => text,
+        other => panic!("expected one text block, got {other:?}"),
+    }
+}
+
+/// One batch of up to two calls at a time: `toolu_q` returns at once,
+/// which lets `toolu_r2` start beside `toolu_r1`, and `toolu_w` waits
+/// for a free slot that never comes. `cancels` makes `toolu_r2` cancel
+/// the run as it starts.
+fn batch_of_four(
+    cancels: Option<CancellationToken>,
+) -> (Conversation<ScriptedModel>, Arc<ToolResultChunks>) {
+    let chunks = Arc::new(ToolResultChunks::default());
+    let model = ScriptedModel::new([calls(&[
+        ("toolu_q", "quick"),
+        ("toolu_r1", "linger"),
+        ("toolu_r2", "linger_cancels"),
+        ("toolu_w", "quick"),
+    ])]);
+    let chat = Conversation::builder(model)
+        .tool(Quick)
+        .tool(Lingers {
+            name: "linger",
+            cancel: None,
+        })
+        .tool(Lingers {
+            name: "linger_cancels",
+            cancel: cancels,
+        })
+        .tool_concurrency(2)
+        .middleware(chunks.clone())
+        .build()
+        .expect("build");
+    (chat, chunks)
+}
+
+/// What each case of an aborted batch gets: a call that returned keeps
+/// its result, the calls that were running get the "while it ran"
+/// error, and the call still waiting for its turn the "not run" one.
+/// The same results go out as `ToolResult` chunks, in the calls' order.
+fn assert_batch_of_four(
+    new_messages: &[Message],
+    chat: &Conversation<ScriptedModel>,
+    chunks: &ToolResultChunks,
+    reason: &str,
+) {
+    let results = tool_results(new_messages);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["toolu_q", "toolu_r1", "toolu_r2", "toolu_w"]);
+    assert!(!results[0].1.is_error);
+    assert_eq!(text(&results[0].1), "done");
+    assert_aborted_while_running(&results[1].1, reason);
+    assert_aborted_while_running(&results[2].1, reason);
+    assert_not_run(&results[3].1, reason);
+    assert_eq!(chunks.results(), results);
+    assert_eq!(chunks.closing_hooks(), 1);
+    check_pairing(chat.messages()).unwrap();
+}
+
+#[tokio::test]
+async fn timeout_mid_batch_keeps_what_returned_and_tells_running_from_waiting() {
+    let timeout = Duration::from_millis(50);
+    let (mut chat, chunks) = batch_of_four(None);
+
+    let outcome = chat
+        .run_with_options("hi", RunOptions::new().timeout(timeout))
+        .await
+        .expect("aborts are Ok");
+
+    assert!(matches!(
+        outcome.finish_reason,
+        FinishReason::Aborted(AbortReason::Timeout(_))
+    ));
+    assert_batch_of_four(
+        &outcome.new_messages,
+        &chat,
+        &chunks,
+        &AbortReason::Timeout(timeout).to_string(),
+    );
+}
+
+#[tokio::test]
+async fn cancellation_mid_batch_keeps_what_returned_and_tells_running_from_waiting() {
+    let token = CancellationToken::new();
+    let (mut chat, chunks) = batch_of_four(Some(token.clone()));
+
+    let outcome = chat
+        .run_with_options("hi", RunOptions::new().cancellation(token))
+        .await
+        .expect("aborts are Ok");
+
+    assert!(matches!(
+        outcome.finish_reason,
+        FinishReason::Aborted(AbortReason::Cancelled)
+    ));
+    assert_batch_of_four(&outcome.new_messages, &chat, &chunks, "cancelled by caller");
+}
+
+/// Never lets the `after` hooks of `toolu_a` end; cancels `cancel`
+/// there first when set, so the run aborts during them.
+struct StallsAfterFirstCall {
+    cancel: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl ChatMiddleware for StallsAfterFirstCall {
+    async fn on_after_tool_call(&self, call: &ToolCallInfo, _: &Value, _: &ToolResultContent) {
+        if call.call_id == "toolu_a" {
+            if let Some(token) = &self.cancel {
+                token.cancel();
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Two calls that run together and both return; the run aborts during
+/// the `after` hooks of the first. Both keep their real result. Only
+/// the second gets a `ToolResult` chunk: the first one's would follow
+/// its `after` hooks, where the abort landed.
+async fn abort_during_after_hooks(
+    options: RunOptions,
+    cancel: Option<CancellationToken>,
+) -> FinishReason {
+    let chunks = Arc::new(ToolResultChunks::default());
+    let model = ScriptedModel::new([calls(&[("toolu_a", "quick"), ("toolu_b", "quick")])]);
+    let mut chat = Conversation::builder(model)
+        .tool(Quick)
+        .tool_concurrency(2)
+        .middleware(chunks.clone())
+        .middleware(Arc::new(StallsAfterFirstCall { cancel }))
+        .build()
+        .expect("build");
+
+    let outcome = chat
+        .run_with_options("hi", options)
+        .await
+        .expect("aborts are Ok");
+
+    let results = tool_results(&outcome.new_messages);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["toolu_a", "toolu_b"]);
+    for (_, content) in &results {
+        assert!(!content.is_error);
+        assert_eq!(text(content), "done");
+    }
+    assert_eq!(chunks.results(), results[1..]);
+    assert_eq!(chunks.closing_hooks(), 1);
+    check_pairing(chat.messages()).unwrap();
+    outcome.finish_reason
+}
+
+#[tokio::test]
+async fn timeout_during_after_hooks_keeps_the_results_of_the_batch() {
+    let reason =
+        abort_during_after_hooks(RunOptions::new().timeout(Duration::from_millis(50)), None).await;
+    assert!(matches!(
+        reason,
+        FinishReason::Aborted(AbortReason::Timeout(_))
+    ));
+}
+
+#[tokio::test]
+async fn cancellation_during_after_hooks_keeps_the_results_of_the_batch() {
+    let token = CancellationToken::new();
+    let reason =
+        abort_during_after_hooks(RunOptions::new().cancellation(token.clone()), Some(token)).await;
+    assert!(matches!(
+        reason,
+        FinishReason::Aborted(AbortReason::Cancelled)
+    ));
+}
+
+/// Cancels `cancel` and returns `"done"` at once; may run alongside
+/// other calls.
+struct CancelsAndReturns {
+    cancel: CancellationToken,
+}
+
+#[async_trait]
+impl ToolDyn for CancelsAndReturns {
+    fn name(&self) -> &str {
+        "cancels"
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition("cancels")
+    }
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+    async fn call(&self, _: Value, _ctx: &ToolContext) -> ToolResultContent {
+        self.cancel.cancel();
+        ToolResultContent::text("done")
+    }
+}
+
+/// The run is cancelled by a call that then returns, and the call still
+/// running ends on its token in the same poll, so the batch ends before
+/// the abort is seen. The step still aborts: the call that returned
+/// keeps its result, the one the cancellation stopped is answered as
+/// stopped by the abort rather than by `cancel_tool`.
+#[tokio::test]
+async fn cancellation_as_the_batch_ends_still_aborts_the_step() {
+    let token = CancellationToken::new();
+    let chunks = Arc::new(ToolResultChunks::default());
+    let model = ScriptedModel::new([calls(&[("toolu_r", "linger"), ("toolu_c", "cancels")])]);
+    let mut chat = Conversation::builder(model)
+        .tool(Lingers {
+            name: "linger",
+            cancel: None,
+        })
+        .tool(CancelsAndReturns {
+            cancel: token.clone(),
+        })
+        .tool_concurrency(2)
+        .middleware(chunks.clone())
+        .build()
+        .expect("build");
+
+    let outcome = chat
+        .run_with_options("hi", RunOptions::new().cancellation(token))
+        .await
+        .expect("aborts are Ok");
+
+    assert!(matches!(
+        outcome.finish_reason,
+        FinishReason::Aborted(AbortReason::Cancelled)
+    ));
+    let results = tool_results(&outcome.new_messages);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["toolu_r", "toolu_c"]);
+    assert_aborted_while_running(&results[0].1, "cancelled by caller");
+    assert!(!results[1].1.is_error);
+    assert_eq!(text(&results[1].1), "done");
+    assert_eq!(chunks.results(), results);
+    assert_eq!(chunks.closing_hooks(), 1);
+    check_pairing(chat.messages()).unwrap();
 }
