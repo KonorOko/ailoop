@@ -310,8 +310,9 @@ impl RunControl {
     /// - While the tool runs, with `CancelPolicy::Await`, its
     ///   [`CancellationToken`] fires and the engine waits for the tool
     ///   to return, then records what it returned as the call's result.
-    ///   The `after` hooks fire with that result. An abort of the run
-    ///   while the engine waits still drops the call.
+    ///   The `after` hooks fire with that result. While the engine
+    ///   waits, [`Self::background_tool`] returns `false` for the call;
+    ///   an abort of the run still drops it.
     ///
     /// In every case the call's [`crate::StreamChunk::ToolResult`] has
     /// `cancelled` set.
@@ -426,11 +427,15 @@ impl RunControl {
     }
 
     /// Stop a call moved to the background with
-    /// [`Self::background_tool`]: its token fires and its future is
-    /// dropped, so it stops even if the tool ignores the token. Its
-    /// result becomes an error saying it was cancelled and may have
-    /// partly completed (with [`BackgroundToolResult::cancelled`] set),
-    /// delivered like any background result. Returns `false`, doing
+    /// [`Self::background_tool`]: its token fires. With the default
+    /// `CancelPolicy::Race` (see `ToolDyn::cancel_policy` in
+    /// `ailoop-tools`), its future is dropped, so it stops even if the
+    /// tool ignores the token, and its result becomes an error saying
+    /// it was cancelled and may have partly completed. With
+    /// `CancelPolicy::Await`, the tool is left to return, and its
+    /// result is what it returned. Either way the result has
+    /// [`BackgroundToolResult::cancelled`] set and is delivered like
+    /// any background result. Returns `false`, doing
     /// nothing, when no moved call with that id is still running
     /// (unknown, not moved, or already finished). If several moved
     /// calls with that id are running (a provider reusing call ids

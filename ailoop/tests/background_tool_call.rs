@@ -5,15 +5,16 @@
 //! outside the run; its real result reaches the run while the run takes
 //! it, and the `BackgroundConfig::on_result` callback always.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ailoop::{
-    AbortReason, BackgroundConfig, BackgroundToolResult, CallState, CancellationToken,
-    ChatMiddleware, Conversation, FinishReason, Inbound, Message, RunConfig, RunControl,
-    RunOptions, Sanitize, StreamChunk, TimeoutTool, ToolCallInfo, ToolDecision, ToolDefinition,
-    ToolProgress, ToolResultBlock, ToolResultContent, Usage, UserBlock, advanced::run_chat,
+    AbortReason, BackgroundConfig, BackgroundToolResult, CallState, CancelPolicy,
+    CancellationToken, ChatMiddleware, Conversation, FinishReason, Inbound, Message, RunConfig,
+    RunControl, RunErrorInfo, RunFinishedInfo, RunId, RunOptions, Sanitize, StreamChunk,
+    TimeoutTool, ToolCallInfo, ToolDecision, ToolDefinition, ToolProgress, ToolResultBlock,
+    ToolResultContent, Usage, UserBlock, advanced::run_chat,
 };
 use ailoop_core::testing::ScriptedModel;
 use ailoop_tools::{ToolContext, ToolDyn, ToolRegistry};
@@ -1507,4 +1508,354 @@ async fn result_arriving_in_the_last_allowed_step_is_not_taken() {
         assert_eq!(result.content.as_text(), Some("job done"));
         assert!(results.try_recv().is_err(), "reported once");
     }
+}
+
+/// A backgroundable tool with `CancelPolicy::Await`: signals `started`,
+/// waits for its token (unless `ignores_token`) and signals
+/// `saw_cancel`, then after `tail` answers `"<name> saved"`.
+struct Saver {
+    name: &'static str,
+    ignores_token: bool,
+    tail: Duration,
+    started: Notify,
+    saw_cancel: Notify,
+    finished: AtomicBool,
+}
+
+impl Saver {
+    fn new(name: &'static str, tail: Duration) -> Self {
+        Self {
+            name,
+            ignores_token: false,
+            tail,
+            started: Notify::new(),
+            saw_cancel: Notify::new(),
+            finished: AtomicBool::new(false),
+        }
+    }
+    fn finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolDyn for Saver {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        ToolDefinition::new(self.name, "test saver", json!({"type": "object"}), vec![])
+    }
+    fn backgroundable(&self) -> bool {
+        true
+    }
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Await
+    }
+    async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
+        self.started.notify_one();
+        if !self.ignores_token {
+            ctx.cancellation().cancelled().await;
+            self.saw_cancel.notify_one();
+        }
+        tokio::time::sleep(self.tail).await;
+        self.finished.store(true, Ordering::SeqCst);
+        ToolResultContent::text(format!("{} saved", self.name))
+    }
+}
+
+/// Counts the closing hooks it receives.
+#[derive(Default)]
+struct Closes(AtomicUsize);
+
+#[async_trait::async_trait]
+impl ChatMiddleware for Closes {
+    async fn on_run_finished(&self, _: &RunFinishedInfo<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    async fn on_run_error(&self, _: &RunErrorInfo<'_>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn on_run_dropped(&self, _: &RunId) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The `cancelled` mark on the call's `ToolResult` chunk.
+fn cancelled_of(chunks: &[StreamChunk], call: &str) -> bool {
+    chunks
+        .iter()
+        .find_map(|c| match c {
+            StreamChunk::ToolResult {
+                call_id, cancelled, ..
+            } if call_id == call => Some(*cancelled),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no ToolResult for {call}"))
+}
+
+/// The call's `BackgroundToolFinished` chunk, as `(content, cancelled)`.
+fn background_finished(chunks: &[StreamChunk], call: &str) -> (ToolResultContent, bool) {
+    chunks
+        .iter()
+        .find_map(|c| match c {
+            StreamChunk::BackgroundToolFinished {
+                call_id,
+                content,
+                cancelled,
+                ..
+            } if call_id == call => Some((content.clone(), *cancelled)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no BackgroundToolFinished for {call}"))
+}
+
+/// On the task path (a backgroundable call, not moved), `cancel_tool`
+/// on an `Await` call waits for it and records what it returned, marked
+/// cancelled, in the chunk, the `after` hooks and the history; while it
+/// waits the call cannot be moved. A `Race` call cancelled in the same
+/// step still gets the engine's text.
+#[tokio::test(start_paused = true)]
+async fn await_tool_on_the_task_path_records_what_it_returned_after_cancel_tool() {
+    let control = RunControl::new();
+    let saver = Arc::new(Saver::new("saver", Duration::from_secs(5)));
+    let job = Arc::new(Job::new("job", 30));
+    let mut registry = tools([job.clone()]);
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([
+        tool_calls_turn(&[("t1", "saver"), ("t2", "job")]),
+        text_turn("done"),
+    ]);
+    let (background, mut results) = callback();
+    let after = Arc::new(After::default());
+    let closes = Arc::new(Closes::default());
+    let mut cfg = config(&control, background);
+    cfg.middlewares = vec![after.clone(), closes.clone()];
+    let canceller = {
+        let (control, saver, job) = (control.clone(), saver.clone(), job.clone());
+        tokio::spawn(async move {
+            saver.started.notified().await;
+            assert!(control.cancel_tool("t1"));
+            saver.saw_cancel.notified().await;
+            assert!(
+                !control.background_tool("t1"),
+                "a cancelled call being waited for is not moved"
+            );
+            job.started.notified().await;
+            assert!(control.cancel_tool("t2"));
+        })
+    };
+    let chunks = collect(&model, &registry, cfg).await;
+    canceller.await.unwrap();
+
+    assert!(saver.finished());
+    let saved = result_of(&chunks, "t1");
+    assert!(!saved.is_error);
+    assert_eq!(saved.as_text(), Some("saver saved"));
+    assert!(cancelled_of(&chunks, "t1"));
+    assert_eq!(result_of(&chunks, "t2").as_text(), Some(WHILE_RUNNING));
+    assert!(cancelled_of(&chunks, "t2"));
+    assert!(backgrounded(&chunks, "t1").is_none());
+    let seen: Vec<_> = after
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, content)| (id.clone(), content.as_text().map(str::to_owned)))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("t1".to_string(), Some("saver saved".to_string())),
+            ("t2".to_string(), Some(WHILE_RUNNING.to_string())),
+        ]
+    );
+    let (reason, new_messages) = finish(&chunks);
+    assert_eq!(reason, FinishReason::EndTurn);
+    assert_eq!(
+        user_texts(&new_messages),
+        [
+            "result t1: saver saved".to_string(),
+            format!("result t2: {WHILE_RUNNING}"),
+        ]
+    );
+    assert_eq!(closes.0.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(results.try_recv().is_err());
+}
+
+/// A run cancelled while the engine waits for an `Await` call on the
+/// task path drops the call as before: its tool does not finish, and
+/// nothing reaches the callback.
+#[tokio::test(start_paused = true)]
+async fn run_abort_while_awaiting_on_the_task_path_drops_the_call() {
+    let control = RunControl::new();
+    let saver = Arc::new(Saver::new("saver", Duration::from_secs(30)));
+    let mut registry = ToolRegistry::new();
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "saver")]), text_turn("done")]);
+    let (background, mut results) = callback();
+    let closes = Arc::new(Closes::default());
+    let run_token = CancellationToken::new();
+    let mut cfg = config(&control, background);
+    cfg.middlewares = vec![closes.clone()];
+    cfg.cancellation = Some(run_token.clone());
+    let canceller = {
+        let (control, saver, run_token) = (control.clone(), saver.clone(), run_token.clone());
+        tokio::spawn(async move {
+            saver.started.notified().await;
+            assert!(control.cancel_tool("t1"));
+            saver.saw_cancel.notified().await;
+            run_token.cancel();
+        })
+    };
+    let chunks = collect(&model, &registry, cfg).await;
+    canceller.await.unwrap();
+
+    let (reason, _) = finish(&chunks);
+    assert_eq!(reason, FinishReason::Aborted(AbortReason::Cancelled));
+    assert!(result_of(&chunks, "t1").is_error);
+    assert!(!cancelled_of(&chunks, "t1"));
+    assert_eq!(closes.0.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!saver.finished(), "the dropped tool does not run on");
+    assert!(results.try_recv().is_err());
+    assert!(!control.background_tool("t1") && !control.cancel_background_tool("t1"));
+}
+
+/// A moved `Await` call stopped with `cancel_background_tool` is waited
+/// for: its real result, after the `on_after_tool_call_mut` hooks and
+/// marked cancelled, reaches the run while it takes results, and the
+/// callback either way.
+#[tokio::test(start_paused = true)]
+async fn moved_await_tool_cancelled_delivers_its_real_result() {
+    let redact = || {
+        Arc::new(Sanitize::new().on_tool_result(|_, result| {
+            for block in &mut result.blocks {
+                if let ToolResultBlock::Text { text } = block {
+                    *text = text.replace("saved", "[redacted]");
+                }
+            }
+        }))
+    };
+    let mover = |control: &RunControl, saver: &Arc<Saver>| {
+        let (control, saver) = (control.clone(), saver.clone());
+        tokio::spawn(async move {
+            saver.started.notified().await;
+            assert!(control.background_tool("t1"));
+        })
+    };
+
+    let control = RunControl::new();
+    let saver = Arc::new(Saver::new("saver", Duration::from_secs(1)));
+    let mut wait = Job::new("wait", 10);
+    wait.background = false;
+    let wait = Arc::new(wait);
+    let mut registry = tools([wait.clone()]);
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([
+        tool_calls_turn(&[("t1", "saver")]),
+        tool_calls_turn(&[("t2", "wait")]),
+        text_turn("done"),
+    ]);
+    let (background, mut results) = callback();
+    let mut cfg = config(&control, background);
+    cfg.middlewares = vec![redact()];
+    let moving = mover(&control, &saver);
+    let canceller = {
+        let (control, wait) = (control.clone(), wait.clone());
+        tokio::spawn(async move {
+            wait.started.notified().await;
+            assert!(control.cancel_background_tool("t1"));
+        })
+    };
+    let chunks = collect(&model, &registry, cfg).await;
+    moving.await.unwrap();
+    canceller.await.unwrap();
+
+    assert!(saver.finished());
+    let (content, cancelled) = background_finished(&chunks, "t1");
+    assert!(cancelled && !content.is_error);
+    assert_eq!(content.as_text(), Some("saver [redacted]"));
+    let (_, new_messages) = finish(&chunks);
+    assert!(user_texts(&new_messages).contains(&"saver [redacted]".to_string()));
+    let result = results.try_recv().unwrap();
+    assert!(result.cancelled && result.delivered);
+    assert_eq!(result.content.as_text(), Some("saver [redacted]"));
+    assert!(results.try_recv().is_err());
+
+    let control = RunControl::new();
+    let saver = Arc::new(Saver::new("saver", Duration::from_secs(1)));
+    let mut registry = ToolRegistry::new();
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "saver")]), text_turn("ok")]);
+    let (background, mut results) = callback();
+    let mut cfg = config(&control, background);
+    cfg.middlewares = vec![redact()];
+    let moving = mover(&control, &saver);
+    collect(&model, &registry, cfg).await;
+    moving.await.unwrap();
+    assert!(results.try_recv().is_err());
+    assert!(control.cancel_background_tool("t1"));
+    let result = results.recv().await.unwrap();
+    assert!(result.cancelled && !result.delivered);
+    assert!(!result.content.is_error);
+    assert_eq!(result.content.as_text(), Some("saver [redacted]"));
+    assert!(saver.finished());
+}
+
+/// An `Await` tool that never looks at its token is still waited for on
+/// the task path, unmoved (`cancel_tool`) and moved
+/// (`cancel_background_tool`).
+#[tokio::test]
+async fn await_tool_ignoring_its_token_is_waited_for_on_the_task_path() {
+    let ignoring = || {
+        let mut saver = Saver::new("saver", Duration::from_millis(150));
+        saver.ignores_token = true;
+        Arc::new(saver)
+    };
+
+    let control = RunControl::new();
+    let saver = ignoring();
+    let mut registry = ToolRegistry::new();
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "saver")]), text_turn("done")]);
+    let (background, mut results) = callback();
+    let canceller = {
+        let (control, saver) = (control.clone(), saver.clone());
+        tokio::spawn(async move {
+            saver.started.notified().await;
+            assert!(control.cancel_tool("t1"));
+        })
+    };
+    let chunks = collect(&model, &registry, config(&control, background)).await;
+    canceller.await.unwrap();
+    assert!(saver.finished());
+    assert_eq!(result_of(&chunks, "t1").as_text(), Some("saver saved"));
+    assert!(cancelled_of(&chunks, "t1"));
+    assert!(results.try_recv().is_err());
+
+    let control = RunControl::new();
+    let saver = ignoring();
+    let mut registry = ToolRegistry::new();
+    registry.register(saver.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "saver")]), text_turn("ok")]);
+    let (background, mut results) = callback();
+    let mover = {
+        let (control, saver) = (control.clone(), saver.clone());
+        tokio::spawn(async move {
+            saver.started.notified().await;
+            assert!(control.background_tool("t1"));
+            assert!(control.cancel_background_tool("t1"));
+        })
+    };
+    collect(&model, &registry, config(&control, background)).await;
+    mover.await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), results.recv())
+        .await
+        .expect("reported to the callback")
+        .unwrap();
+    assert!(saver.finished());
+    assert!(result.cancelled);
+    assert_eq!(result.content.as_text(), Some("saver saved"));
 }
