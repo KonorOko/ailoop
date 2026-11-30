@@ -1811,12 +1811,13 @@ fn run_engine<'a, M: CompletionModel>(
                                 }
                             }
                             if let Some(reason) = abort_reason {
-                                // The call that was in its `after` hooks keeps
-                                // its result (whatever the partially-applied
-                                // transforms left it as) so history isn't left
-                                // with a tool_call missing its tool_result.
-                                tools_result.push(UserBlock::tool_result(id, content));
+                                let current = if moved {
+                                    PendingCall::Backgrounded { id, content }
+                                } else {
+                                    PendingCall::Rejected { id, content }
+                                };
                                 let unanswered: Vec<PendingCall> = held.into_iter()
+                                    .chain(std::iter::once(current))
                                     .chain(answering.map(|slot| slot.into_aborted(&reason)))
                                     .chain(pending).collect();
                                 let chunks = abort_step(

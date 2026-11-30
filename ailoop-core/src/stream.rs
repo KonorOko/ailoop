@@ -207,7 +207,9 @@ pub enum StreamChunk {
     /// and for every call a run aborted while it ran (`"the run was
     /// aborted (<reason>) while it ran; it may have partly completed"`),
     /// so each call of a step gets exactly one `ToolResult`. A call
-    /// that had already returned when the run aborted keeps its result.
+    /// that had already returned when the run aborted keeps its result,
+    /// without the `after` hooks it had not reached (see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]).
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.

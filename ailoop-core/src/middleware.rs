@@ -146,7 +146,9 @@ pub trait ChatMiddleware: Send + Sync {
     /// `run.new_messages` covers everything the engine added to history
     /// this run. When the run was aborted mid-step,
     /// every `tool_use` in it still has its `tool_result`: completed
-    /// calls keep theirs, the rest get a synthesized error, which tells
+    /// calls keep theirs (without going through the `after` hooks they
+    /// had not reached; see [`Self::on_after_tool_call_mut`]), the rest
+    /// get a synthesized error, which tells
     /// a call stopped while it ran (`"the run was aborted (<reason>)
     /// while it ran; it may have partly completed"`) from one that never
     /// started (`"Tool not run: the run was aborted (<reason>)"`).
@@ -288,6 +290,12 @@ pub trait ChatMiddleware: Send + Sync {
     /// result is yielded to the stream consumer or recorded in
     /// history. Read-only; for output rewriting use
     /// [`Self::on_after_tool_call_mut`].
+    ///
+    /// When the run aborts mid-step (cancellation, timeout), the results
+    /// the step keeps do not go through the `after` hooks: a call that
+    /// had returned but whose `after` hooks had not run yet is recorded
+    /// as it returned, and the call whose `after` hooks the abort lands
+    /// in keeps the content it had at that moment.
     async fn on_after_tool_call(
         &self,
         call: &ToolCallInfo,
@@ -301,6 +309,15 @@ pub trait ChatMiddleware: Send + Sync {
     /// (PII scrubbing, truncation-with-marker) run as a phase ahead of
     /// observers. The mutated `result` is what the model sees on the
     /// next turn and what the engine emits in `StreamChunk::ToolResult`.
+    ///
+    /// When the run aborts mid-step (cancellation, timeout), the results
+    /// the step keeps skip this hook: a call that had returned but whose
+    /// `after` hooks had not run yet reaches history and its
+    /// `StreamChunk::ToolResult` untransformed, and the call whose
+    /// `after` hooks the abort lands in keeps the content it had at that
+    /// moment, possibly only partly transformed. A transform that must
+    /// hold for every result (redaction) cannot rely on this hook alone
+    /// when runs can abort.
     ///
     /// For a call moved to the background
     /// (`RunControl::background_tool`) it runs twice: once on the
