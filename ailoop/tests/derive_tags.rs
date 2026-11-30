@@ -85,3 +85,21 @@ fn derive_sets_cancel_await_only_when_asked() {
     assert!(!Migrate.backgroundable());
     assert!(!Migrate.concurrency_safe());
 }
+
+#[ailoop_tool(
+    concurrency_safe,
+    cancel_await,
+    backgroundable,
+    description = "all flags"
+)]
+async fn all_flags(x: i32) -> i32 {
+    x
+}
+
+#[test]
+fn cancel_await_combines_with_other_flags_in_any_order() {
+    use ailoop::{CancelPolicy, ToolDyn};
+    assert_eq!(AllFlags.cancel_policy(), CancelPolicy::Await);
+    assert!(AllFlags.backgroundable());
+    assert!(AllFlags.concurrency_safe());
+}
