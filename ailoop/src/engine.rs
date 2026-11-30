@@ -16,7 +16,8 @@ use ailoop_core::{
 };
 use ailoop_history::{CompactionError, CompactionStats, History};
 use ailoop_tools::{
-    ProgressSink, ToolActivation, ToolContext, ToolDyn, ToolRegistry, ToolRegistryError, UsageSink,
+    CancelPolicy, ProgressSink, ToolActivation, ToolContext, ToolDyn, ToolRegistry,
+    ToolRegistryError, UsageSink,
 };
 use async_stream::try_stream;
 use futures::{FutureExt, StreamExt, stream::BoxStream};
@@ -346,17 +347,18 @@ async fn abort_step(
     guard.clear_calls();
     let mut chunks = Vec::new();
     for call in unanswered {
-        let (id, content) = match call {
+        let (id, content, cancelled) = match call {
             // Nothing to run: the answer given on resume stands.
             PendingCall::Decided {
                 id,
                 decision: ResumeDecision::Answer { content },
                 ..
-            } => (id, content),
+            } => (id, content, false),
             PendingCall::Run { id, .. } | PendingCall::Decided { id, .. } => {
-                (id, not_run_result(&reason))
+                (id, not_run_result(&reason), false)
             }
-            PendingCall::Rejected { id, content } => (id, content),
+            PendingCall::Rejected { id, content } => (id, content, false),
+            PendingCall::Cancelled { id, content } => (id, content, true),
             // Moved to the background: it keeps running, so it keeps
             // its provisional result rather than "not run".
             PendingCall::Backgrounded { id, content } => {
@@ -369,7 +371,7 @@ async fn abort_step(
                     mw.on_chunk(&chunk).await;
                 }
                 chunks.push(chunk);
-                (id, content)
+                (id, content, false)
             }
             // Its chunk went out in the suspended run.
             PendingCall::Answered { id, content } => {
@@ -377,8 +379,7 @@ async fn abort_step(
                 continue;
             }
         };
-        let mut chunk =
-            StreamChunk::tool_result(run_id.clone(), step_id.clone(), id.clone(), content.clone());
+        let mut chunk = tool_result_chunk(run_id, step_id, &id, &content, cancelled);
         for mw in middlewares {
             mw.on_chunk_mut(&mut chunk).await;
         }
@@ -503,6 +504,33 @@ fn cancelled_while_running() -> ToolResultContent {
     ToolResultContent::error(
         "Tool cancelled by the caller while running; it may have partly completed",
     )
+}
+
+/// Whether `RunControl::cancel_tool` stopped the call with `token`: the
+/// token fired while the run's `tool_cancellation`, its parent, did
+/// not (that is the run being cancelled, an abort).
+fn stopped_by_cancel_tool(
+    token: &CancellationToken,
+    tool_cancellation: &CancellationToken,
+) -> bool {
+    token.is_cancelled() && !tool_cancellation.is_cancelled()
+}
+
+/// The `ToolResult` chunk of a call, with `cancelled` set for a call
+/// `RunControl::cancel_tool` stopped.
+fn tool_result_chunk(
+    run_id: &RunId,
+    step_id: &StepId,
+    call_id: &str,
+    content: &ToolResultContent,
+    cancelled: bool,
+) -> StreamChunk {
+    let (run_id, step_id, content) = (run_id.clone(), step_id.clone(), content.clone());
+    if cancelled {
+        StreamChunk::cancelled_tool_result(run_id, step_id, call_id, content)
+    } else {
+        StreamChunk::tool_result(run_id, step_id, call_id, content)
+    }
 }
 
 /// The result recorded for a call the run was aborted before running.
@@ -1378,6 +1406,7 @@ fn run_engine<'a, M: CompletionModel>(
                 .filter_map(|call| match call {
                     PendingCall::Run { id, .. } | PendingCall::Decided { id, .. } => Some(id.clone()),
                     PendingCall::Rejected { .. }
+                    | PendingCall::Cancelled { .. }
                     | PendingCall::Answered { .. }
                     | PendingCall::Backgrounded { .. } => None,
                 })
@@ -1445,9 +1474,9 @@ fn run_engine<'a, M: CompletionModel>(
                         // Cancelled through `RunControl::cancel_tool` before
                         // its turn came: like a rejection, no hook fires.
                         PendingCall::Run { id, .. }
-                            if call_tokens.get(&id).is_some_and(CancellationToken::is_cancelled) =>
+                            if call_tokens.get(&id).is_some_and(|token| stopped_by_cancel_tool(token, &tool_cancellation)) =>
                         {
-                            PendingCall::Rejected { id, content: cancelled_before_run() }
+                            PendingCall::Cancelled { id, content: cancelled_before_run() }
                         }
                         call => call,
                     };
@@ -1457,13 +1486,17 @@ fn run_engine<'a, M: CompletionModel>(
                         // error only goes out as a ToolResult chunk.
                         PendingCall::Rejected { id, content }
                         | PendingCall::Backgrounded { id, content } => {
-                            slots.push(Slot::Answered { id, content, emit: true });
+                            slots.push(Slot::Answered { id, content, emit: true, cancelled: false });
+                            continue;
+                        }
+                        PendingCall::Cancelled { id, content } => {
+                            slots.push(Slot::Answered { id, content, emit: true, cancelled: true });
                             continue;
                         }
                         // Answered in the suspended run, which already
                         // emitted its result.
                         PendingCall::Answered { id, content } => {
-                            slots.push(Slot::Answered { id, content, emit: false });
+                            slots.push(Slot::Answered { id, content, emit: false, cancelled: false });
                             continue;
                         }
                         // Decided on resume: its gates ran in the suspended
@@ -1474,15 +1507,16 @@ fn run_engine<'a, M: CompletionModel>(
                                 .cloned()
                                 .unwrap_or_else(|| tool_cancellation.child_token());
                             let call = ToolCallInfo::new(run_id.clone(), step_id.clone(), id.clone(), name.clone());
+                            let cancelled = matches!(decision, ResumeDecision::Approve) && stopped_by_cancel_tool(&token, &tool_cancellation);
                             let content = match decision {
                                 // Nothing to run, so a cancelled token changes nothing.
                                 ResumeDecision::Answer { content } => Some(content),
-                                ResumeDecision::Approve if token.is_cancelled() => Some(cancelled_before_run()),
+                                ResumeDecision::Approve if cancelled => Some(cancelled_before_run()),
                                 ResumeDecision::Approve => None,
                                 ResumeDecision::Deny { reason } => Some(denied_result(&reason)),
                                 _ => Some(ToolResultContent::error("unsupported ResumeDecision variant")),
                             };
-                            slots.push(Slot::Gated { id, name, args, call, token, content, moved: false, started: false });
+                            slots.push(Slot::Gated { id, name, args, call, token, content, moved: false, started: false, cancelled });
                             continue;
                         }
                     };
@@ -1513,10 +1547,11 @@ fn run_engine<'a, M: CompletionModel>(
                             &mut abort_fut,
                         ).await,
                     };
+                    let cancelled = matches!(decision, Ok(ToolDecision::Continue)) && stopped_by_cancel_tool(&token, &tool_cancellation);
                     let content = match decision {
                         // Cancelled while its `before` hooks ran: the tool is
                         // not invoked, but the `after` hooks still pair up.
-                        Ok(ToolDecision::Continue) if token.is_cancelled() => Some(cancelled_before_run()),
+                        Ok(ToolDecision::Continue) if cancelled => Some(cancelled_before_run()),
                         Ok(ToolDecision::Continue) => None,
                         Ok(ToolDecision::Skip {reason}) => {
                             Some(ToolResultContent::error(format!("Tool skipped: {reason}")))
@@ -1552,7 +1587,7 @@ fn run_engine<'a, M: CompletionModel>(
                             return;
                         }
                     };
-                    slots.push(Slot::Gated { id, name, args, call, token, content, moved: false, started: false });
+                    slots.push(Slot::Gated { id, name, args, call, token, content, moved: false, started: false, cancelled });
                 }
 
                 // Phase 2: run the calls that passed, together. Each
@@ -1599,6 +1634,7 @@ fn run_engine<'a, M: CompletionModel>(
                         .with_usage_sink(delegated.clone())
                         .with_progress_sink(progress.clone());
                         let record = record.clone();
+                        let awaits = catalog.get(name).is_some_and(|tool| matches!(tool.cancel_policy(), CancelPolicy::Await));
                         if let Some(task) = background {
                             return Some(async move {
                                 let _close = CloseOnDrop(progress);
@@ -1649,10 +1685,16 @@ fn run_engine<'a, M: CompletionModel>(
                             }
                             started[index].store(true, Ordering::Relaxed);
                             if let Some(ledger) = &record { ledger.started(id); }
-                            let output = tokio::select! {
+                            let mut running = std::pin::pin!(tools.tool_call_with_ctx(name, args.clone(), &ctx));
+                            let returned = tokio::select! {
                                 biased;
-                                _ = token.cancelled() => CallOutput::Cancelled,
-                                result = tools.tool_call_with_ctx(name, args.clone(), &ctx) => CallOutput::Finished(result),
+                                _ = token.cancelled() => None,
+                                result = &mut running => Some(result),
+                            };
+                            let output = match returned {
+                                Some(result) => CallOutput::Finished(result),
+                                None if awaits => CallOutput::Awaited(running.await),
+                                None => CallOutput::Cancelled,
                             };
                             (index, output)
                         }.boxed())
@@ -1740,24 +1782,27 @@ fn run_engine<'a, M: CompletionModel>(
                     }
                 }
                 for (index, output) in outputs {
-                    let Slot::Gated { name, content, moved: false, .. } = &mut slots[index] else {
+                    let Slot::Gated { name, content, moved: false, cancelled, .. } = &mut slots[index] else {
                         continue;
                     };
+                    let stopped = matches!(output, CallOutput::NotStarted | CallOutput::Cancelled | CallOutput::Awaited(_));
                     *content = Some(match output {
                         // Recorded with the moved calls above.
                         CallOutput::Moved => continue,
                         CallOutput::NotStarted | CallOutput::Cancelled if run_cancelled => continue,
                         CallOutput::NotStarted => cancelled_before_run(),
                         CallOutput::Cancelled => cancelled_while_running(),
-                        CallOutput::Finished(Ok(content)) => content,
+                        CallOutput::Finished(Ok(content)) | CallOutput::Awaited(Ok(content)) => content,
                         // Unreachable while the active set stays a subset
                         // of the catalog; kept in-band all the same.
-                        CallOutput::Finished(Err(ToolRegistryError::NotFound(_))) => {
+                        CallOutput::Finished(Err(ToolRegistryError::NotFound(_)))
+                        | CallOutput::Awaited(Err(ToolRegistryError::NotFound(_))) => {
                             unavailable_tool(name, &ToolActivation::new(catalog.clone(), active_snapshot.clone()))
                         },
-                        CallOutput::Finished(Err(_)) if aborted.is_some() => continue,
-                        CallOutput::Finished(Err(other)) => bail_with_hooks!(Err(EngineError::Tool(other)), &guard, usage_run + delegated.total(), run_msgs)?,
+                        CallOutput::Finished(Err(_)) | CallOutput::Awaited(Err(_)) if aborted.is_some() => continue,
+                        CallOutput::Finished(Err(other)) | CallOutput::Awaited(Err(other)) => bail_with_hooks!(Err(EngineError::Tool(other)), &guard, usage_run + delegated.total(), run_msgs)?,
                     });
+                    *cancelled = stopped;
                 }
                 if let Some(reason) = aborted {
                     let unanswered: Vec<PendingCall> = slots.into_iter().map(|slot| slot.into_aborted(&reason))
@@ -1776,13 +1821,13 @@ fn run_engine<'a, M: CompletionModel>(
                 let mut held = Vec::new();
                 let mut answering = slots.into_iter();
                 while let Some(slot) = answering.next() {
-                    let (id, content, emit, moved) = match slot {
-                        Slot::Answered { id, content, emit } => (id, content, emit, false),
+                    let (id, content, emit, moved, cancelled) = match slot {
+                        Slot::Answered { id, content, emit, cancelled } => (id, content, emit, false, cancelled),
                         slot @ Slot::Deferred { .. } => {
                             held.push(slot.into_unanswered());
                             continue;
                         }
-                        Slot::Gated { id, args, call, content, moved, .. } => {
+                        Slot::Gated { id, args, call, content, moved, cancelled, .. } => {
                             let mut content = content.unwrap_or_else(|| {
                                 ToolResultContent::error("Tool not run: no result was recorded")
                             });
@@ -1813,6 +1858,8 @@ fn run_engine<'a, M: CompletionModel>(
                             if let Some(reason) = abort_reason {
                                 let current = if moved {
                                     PendingCall::Backgrounded { id, content }
+                                } else if cancelled {
+                                    PendingCall::Cancelled { id, content }
                                 } else {
                                     PendingCall::Rejected { id, content }
                                 };
@@ -1827,7 +1874,7 @@ fn run_engine<'a, M: CompletionModel>(
                                 for chunk in chunks { yield chunk; }
                                 return;
                             }
-                            (id, content, true, moved)
+                            (id, content, true, moved, cancelled)
                         }
                     };
 
@@ -1842,12 +1889,7 @@ fn run_engine<'a, M: CompletionModel>(
                         yield chunk;
                     }
                     if emit {
-                        let mut chunk = StreamChunk::tool_result(
-                            run_id.clone(),
-                            step_id.clone(),
-                            id.clone(),
-                            content.clone(),
-                        );
+                        let mut chunk = tool_result_chunk(&run_id, &step_id, &id, &content, cancelled);
                         for mw in &config.middlewares { mw.on_chunk_mut(&mut chunk).await; }
                         for mw in &config.middlewares { mw.on_chunk(&chunk).await; }
                         yield chunk;
@@ -1873,18 +1915,16 @@ fn run_engine<'a, M: CompletionModel>(
                 // answered now.
                 for call in pending {
                     let answer = match call {
-                        PendingCall::Rejected { id, content } => Some((id, content)),
+                        PendingCall::Rejected { id, content } => Some((id, content, false)),
                         PendingCall::Run { id, .. }
                             if call_tokens.get(&id).is_some_and(CancellationToken::is_cancelled) =>
                         {
-                            Some((id, cancelled_before_run()))
+                            Some((id, cancelled_before_run(), true))
                         }
                         _ => None,
                     };
-                    if let Some((id, content)) = answer {
-                        let mut chunk = StreamChunk::tool_result(
-                            run_id.clone(), step_id.clone(), id.clone(), content.clone(),
-                        );
+                    if let Some((id, content, cancelled)) = answer {
+                        let mut chunk = tool_result_chunk(&run_id, &step_id, &id, &content, cancelled);
                         for mw in &config.middlewares { mw.on_chunk_mut(&mut chunk).await; }
                         for mw in &config.middlewares { mw.on_chunk(&chunk).await; }
                         yield chunk;
@@ -2202,6 +2242,9 @@ enum CallOutput {
     Moved,
     /// The tool returned.
     Finished(Result<ToolResultContent, ToolRegistryError>),
+    /// `RunControl::cancel_tool` fired its token while the tool ran,
+    /// and the tool, with `CancelPolicy::Await`, returned this after.
+    Awaited(Result<ToolResultContent, ToolRegistryError>),
 }
 
 /// What a batch in flight produced next: its results, or a progress
@@ -2222,6 +2265,8 @@ enum Slot {
         /// Whether its `ToolResult` chunk still has to go out (not when
         /// the suspended run already emitted it).
         emit: bool,
+        /// `RunControl::cancel_tool` stopped it.
+        cancelled: bool,
     },
     /// A gate returned `Defer`; it waits in the run's suspension.
     Deferred {
@@ -2246,6 +2291,9 @@ enum Slot {
         /// before it returned answers it as stopped while running
         /// rather than as not run.
         started: bool,
+        /// `RunControl::cancel_tool` stopped it, and `content` is the
+        /// result it got for that.
+        cancelled: bool,
     },
 }
 
@@ -2260,6 +2308,13 @@ impl Slot {
                 id,
                 content,
                 emit: true,
+                cancelled: true,
+            } => PendingCall::Cancelled { id, content },
+            Slot::Answered {
+                id,
+                content,
+                emit: true,
+                ..
             } => PendingCall::Rejected { id, content },
             Slot::Answered { id, content, .. } => PendingCall::Answered { id, content },
             Slot::Gated {
@@ -2268,6 +2323,12 @@ impl Slot {
                 moved: true,
                 ..
             } => PendingCall::Backgrounded { id, content },
+            Slot::Gated {
+                id,
+                content: Some(content),
+                cancelled: true,
+                ..
+            } => PendingCall::Cancelled { id, content },
             Slot::Gated {
                 id,
                 content: Some(content),
@@ -2311,6 +2372,14 @@ enum PendingCall {
     /// JSON object or the tool is not in the active set, or, in a step
     /// the run leaves, the result the call already had.
     Rejected {
+        id: String,
+        content: ToolResultContent,
+    },
+    /// Stopped by `RunControl::cancel_tool`, and answered with
+    /// `content`: the engine's cancellation error or, with
+    /// `CancelPolicy::Await`, what the tool returned. Its `ToolResult`
+    /// chunk has `cancelled` set.
+    Cancelled {
         id: String,
         content: ToolResultContent,
     },

@@ -284,7 +284,8 @@ impl RunControl {
 
     /// Cancel one tool call of the step in flight, by the `call_id`
     /// its `ToolCallStarted` chunk carried. The run is not aborted: the
-    /// call gets an error result and the run goes on. Returns `false`,
+    /// call gets a result, as described below, and the run goes on.
+    /// Returns `false`,
     /// doing nothing, when no call of the step in flight has that id
     /// (unknown, already answered, or from a run that ended).
     ///
@@ -299,12 +300,21 @@ impl RunControl {
     ///   result; the `on_after_tool_call*` hooks fire with it, since
     ///   the `before` hooks did. A `Skip` or `Terminate` from them
     ///   still wins.
-    /// - While the tool runs, its [`CancellationToken`] fires and the
-    ///   engine drops the tool future, so the call stops even if the
-    ///   tool ignores the token. The result reads `"Tool cancelled by
-    ///   the caller while running; it may have partly completed"`: the
-    ///   tool may already have had its effect. The `after` hooks fire
-    ///   with that result.
+    /// - While the tool runs, with the default `CancelPolicy::Race`
+    ///   (see `ToolDyn::cancel_policy` in `ailoop-tools`), its
+    ///   [`CancellationToken`] fires and the engine drops the tool
+    ///   future, so the call stops even if the tool ignores the token.
+    ///   The result reads `"Tool cancelled by the caller while running;
+    ///   it may have partly completed"`: the tool may already have had
+    ///   its effect. The `after` hooks fire with that result.
+    /// - While the tool runs, with `CancelPolicy::Await`, its
+    ///   [`CancellationToken`] fires and the engine waits for the tool
+    ///   to return, then records what it returned as the call's result.
+    ///   The `after` hooks fire with that result. An abort of the run
+    ///   while the engine waits still drops the call.
+    ///
+    /// In every case the call's [`crate::StreamChunk::ToolResult`] has
+    /// `cancelled` set.
     pub fn cancel_tool(&self, call_id: &str) -> bool {
         match self.calls().get(call_id) {
             Some(token) => {
