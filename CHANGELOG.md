@@ -84,7 +84,8 @@ and this project adheres to
   `TimeoutTool` forwards the policy of the tool it wraps; `McpTool` and
   `SubAgentTool` stay `Race`. See the `ailoop-tools` README.
 - `StreamChunk::ToolResult` has a `cancelled: bool` field, set when
-  `RunControl::cancel_tool` stopped the call, and
+  `RunControl::cancel_tool` stopped the call or the run's cancellation
+  waited for a `CancelPolicy::Await` call, and
   `StreamChunk::cancelled_tool_result` builds it with `cancelled` set
   (`StreamChunk::tool_result` leaves it unset). The variant was already
   `#[non_exhaustive]`.
@@ -231,11 +232,16 @@ and this project adheres to
   `cancelled = true` (on `StreamChunk::ToolResult` or
   `BackgroundToolResult`), instead of the engine's cancellation error.
   Cancelling the run through `RunConfig::cancellation` waits for the
-  `Await` calls that were running and records their real results before
-  the run ends as aborted; the `Race` calls of the same step are dropped
+  `Await` calls that were running and records their real results, with
+  `cancelled = true`, before the run ends as aborted; the `Race` calls of the same step are dropped
   and the calls still waiting for their turn do not start. The run
-  timeout never waits: it drops an `Await` call like a `Race` one. A
-  dropped run stream drops every running call, whatever its policy.
+  timeout never waits: it drops an `Await` call like a `Race` one, also
+  when it passes while the run's cancellation is waiting (the run then
+  ends as `Aborted(Timeout)`). A dropped run stream drops every running
+  call, whatever its policy.
+- A run cancelled (or timed out) during a step that would suspend now
+  ends as aborted instead of suspended: the step's deferred and pending
+  calls get the abort's `not run` text.
 - The results an aborted step keeps for calls that had already returned
   do not go through the `on_after_tool_call_mut` or `on_after_tool_call`
   hooks those calls had not reached: a middleware that redacts tool

@@ -51,8 +51,9 @@ The engine waits for an `Await` call when it is cut by
 `RunControl::cancel_tool`, by `RunControl::cancel_background_tool`
 (after the call was moved to the background), or by cancelling the
 whole run through `RunConfig::cancellation`. A result recorded after
-`cancel_tool` or `cancel_background_tool` is marked `cancelled = true`
-(on `StreamChunk::ToolResult` or `BackgroundToolResult`). When the run
+`cancel_tool`, `cancel_background_tool` or the run's cancellation is
+marked `cancelled = true` (on `StreamChunk::ToolResult` or
+`BackgroundToolResult`). When the run
 is cancelled, the engine waits for the `Await` calls that were running
 and records their results before the run ends as aborted; it drops the
 `Race` calls of the same step and does not start the calls still
