@@ -33,6 +33,22 @@ and this project adheres to
   `kind()` is `Interrupted` and `RetryingModel` treats it as transient.
   Chunks received before the cut are still delivered.
 
+- A step aborted by cancelling the run or by its timeout no longer
+  throws away the results of its tool calls. A call that had already
+  returned keeps its real result, also when it finished in the same
+  concurrent batch or when the abort lands in another call's
+  `on_after_tool_call*` hooks. The call that was running gets `the run
+  was aborted ({reason}) while it ran; it may have partly completed`
+  instead of `Tool not run: the run was aborted ({reason})`, which now
+  only goes to calls that never started (a call waiting for its turn,
+  since tools that are not `concurrency_safe` run one at a time). The
+  call whose `after` hooks the abort lands in now gets its
+  `StreamChunk::ToolResult` too, so each call of a step gets exactly
+  one.
+- Cancelling the run is no longer taken for `RunControl::cancel_tool`
+  when it lands at the end of a call's `before` hooks: the call gets the
+  abort text and its `ToolResult` has `cancelled = false`.
+
 ### Added
 
 - `ReasoningEffort::XHigh` and `ReasoningEffort::Max`. On adaptive
@@ -57,6 +73,23 @@ and this project adheres to
   adapter reads it from `message_start` and from the `fallback` block, so
   after a server-side fallback it names the fallback model. `JsonTracer`
   writes it to `turn_finished` and `TracingMiddleware` logs it.
+
+- `CancelPolicy` (`Race`, the default, or `Await`) in `ailoop-tools`,
+  re-exported from `ailoop`: what the engine does with a running tool
+  call when that call is cancelled. `Race` drops the call; `Await` fires
+  its token, waits for it to return and records what it returned. A
+  tool reports it through `ToolDyn::cancel_policy` (default `Race`); a
+  typed `Tool` sets `const CANCEL_POLICY`, which the blanket impl
+  forwards, and `#[ailoop_tool(cancel_await)]` sets it to `Await`.
+  `TimeoutTool` forwards the policy of the tool it wraps; `McpTool` and
+  `SubAgentTool` stay `Race`. See the `ailoop-tools` README.
+- `StreamChunk::ToolResult` has a `cancelled: bool` field, set when
+  `RunControl::cancel_tool` stopped the call, and
+  `StreamChunk::cancelled_tool_result` builds it with `cancelled` set
+  (`StreamChunk::tool_result` leaves it unset). The variant was already
+  `#[non_exhaustive]`.
+- `JsonTracer` writes `cancelled` (always present, like on
+  `background_tool_finished`) to every `tool_result` line.
 
 ### Changed (BREAKING)
 
@@ -191,6 +224,23 @@ and this project adheres to
 - On adaptive Anthropic models, `ReasoningEffort::Budget(n)` is
   bucketised like Chat Completions: below 2048 is `"low"`, below 8192 is
   `"medium"`, otherwise `"high"`. Legacy models still get `n` verbatim.
+
+- With a `CancelPolicy::Await` tool, `RunControl::cancel_tool` and
+  `RunControl::cancel_background_tool` fire the call's token and wait
+  for it, and the call's result is what the tool returned, with
+  `cancelled = true` (on `StreamChunk::ToolResult` or
+  `BackgroundToolResult`), instead of the engine's cancellation error.
+  Cancelling the run through `RunConfig::cancellation` waits for the
+  `Await` calls that were running and records their real results before
+  the run ends as aborted; the `Race` calls of the same step are dropped
+  and the calls still waiting for their turn do not start. The run
+  timeout never waits: it drops an `Await` call like a `Race` one. A
+  dropped run stream drops every running call, whatever its policy.
+- The results an aborted step keeps for calls that had already returned
+  do not go through the `on_after_tool_call_mut` or `on_after_tool_call`
+  hooks those calls had not reached: a middleware that redacts tool
+  output does not see them, and they reach the history and the
+  `ToolResult` chunk as the tool returned them.
 
 ### Migration
 
