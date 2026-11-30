@@ -38,8 +38,8 @@ async fn migrate(target: String, ctx: &ToolContext) -> String {
 ```
 
 - `Race` (the default): the engine drops the call without waiting for
-  it, and the model reads that the call was cancelled and may have
-  partly completed.
+  it, and the model reads an engine error saying the call was stopped
+  while it ran and may have partly completed.
 - `Await`: the engine fires the call's token (`ctx.cancellation()`),
   waits for the tool to return, and records what it returned as the
   call's result, so the model reads what the tool actually did.
