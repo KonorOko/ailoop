@@ -311,8 +311,10 @@ impl RunControl {
     ///   [`CancellationToken`] fires and the engine waits for the tool
     ///   to return, then records what it returned as the call's result.
     ///   The `after` hooks fire with that result. While the engine
-    ///   waits, [`Self::background_tool`] returns `false` for the call;
-    ///   an abort of the run still drops it.
+    ///   waits, [`Self::background_tool`] returns `false` for the call.
+    ///   The run's timeout still drops it; if the run is cancelled
+    ///   meanwhile, the engine keeps waiting and records what the tool
+    ///   returned without the `after` hooks.
     ///
     /// In every case the call's [`crate::StreamChunk::ToolResult`] has
     /// `cancelled` set.

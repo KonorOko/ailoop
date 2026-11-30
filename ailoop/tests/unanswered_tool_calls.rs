@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use ailoop::{
     AbortReason, AssistantBlock, CancelPolicy, CancellationToken, ChatMiddleware, ChatRequest,
-    CompletionModel, Conversation, FinishReason, Message, RunControl, RunErrorInfo,
+    CompletionModel, Conversation, FinishReason, Message, ResumeDecision, RunControl, RunErrorInfo,
     RunFinishedInfo, RunId, RunOptions, StreamChunk, ToolCallInfo, ToolDecision, ToolDefinition,
     ToolResultBlock, ToolResultContent, Usage, UserBlock,
 };
@@ -789,11 +789,13 @@ impl Route {
     }
 }
 
-/// `CancelPolicy::Await`: cancels `cancel` as it starts when set, waits
-/// for its token unless `ignores_token`, then still works for `tail`
-/// before answering `"saved"`. May run alongside other calls; on
-/// `Route::Task` it is backgroundable.
+/// `CancelPolicy::Await` tool named `name` (`"saves"` by default):
+/// cancels `cancel` as it starts when set, waits for its token unless
+/// `ignores_token`, then still works for `tail` before answering
+/// `"saved"`. May run alongside other calls; on `Route::Task` it is
+/// backgroundable.
 struct Saves {
+    name: &'static str,
     route: Route,
     cancel: Option<CancellationToken>,
     ignores_token: bool,
@@ -805,6 +807,7 @@ struct Saves {
 impl Saves {
     fn new(route: Route, tail: Duration) -> Self {
         Self {
+            name: "saves",
             route,
             cancel: None,
             ignores_token: false,
@@ -822,10 +825,10 @@ impl Saves {
 #[async_trait]
 impl ToolDyn for Saves {
     fn name(&self) -> &str {
-        "saves"
+        self.name
     }
     fn tool_definition(&self) -> ToolDefinition {
-        definition("saves")
+        definition(self.name)
     }
     fn concurrency_safe(&self) -> bool {
         true
@@ -1177,4 +1180,172 @@ async fn run_cancel_as_a_step_suspends_aborts_it() {
     assert!(chunks.marked().is_empty());
     assert_eq!(chunks.closing_hooks(), 1);
     check_pairing(chat.messages()).unwrap();
+}
+
+/// The timeout passing while the run's cancellation waits for two
+/// `Await` calls: the one that returned by then keeps what it returned,
+/// marked cancelled; the one still running is let go of as stopped
+/// while it ran.
+#[tokio::test]
+async fn timeout_during_the_cancel_wait_keeps_the_await_call_that_returned() {
+    for route in [Route::Inline, Route::Task] {
+        let token = CancellationToken::new();
+        let timeout = Duration::from_millis(300);
+        let chunks = Arc::new(ToolResultChunks::default());
+        let mut fast = Saves::new(route, Duration::from_millis(20));
+        fast.name = "fast";
+        fast.cancel = Some(token.clone());
+        let fast = Arc::new(fast);
+        let mut slow = Saves::new(route, Duration::from_secs(60));
+        slow.name = "slow";
+        let slow = Arc::new(slow);
+        let model = ScriptedModel::new([calls(&[("toolu_s", "slow"), ("toolu_f", "fast")])]);
+        let mut chat = Conversation::builder(model)
+            .tool_dyn(slow.clone())
+            .tool_dyn(fast.clone())
+            .tool_concurrency(2)
+            .middleware(chunks.clone())
+            .build()
+            .expect("build");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            chat.run_with_options("hi", route.options().cancellation(token).timeout(timeout)),
+        )
+        .await
+        .expect("the timeout ends the wait")
+        .expect("aborts are Ok");
+
+        assert_eq!(
+            outcome.finish_reason,
+            FinishReason::Aborted(AbortReason::Timeout(timeout)),
+            "{route:?}"
+        );
+        assert!(fast.finished() && !slow.finished(), "{route:?}");
+        let results = tool_results(&outcome.new_messages);
+        let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["toolu_s", "toolu_f"], "{route:?}");
+        assert_aborted_while_running(&results[0].1, &AbortReason::Timeout(timeout).to_string());
+        assert_eq!(text(&results[1].1), "saved", "{route:?}");
+        assert_eq!(chunks.results(), results, "{route:?}");
+        assert_eq!(chunks.marked(), ["toolu_f"], "{route:?}");
+        assert_eq!(chunks.after_hooks(), 0, "{route:?}");
+        assert_eq!(chunks.closing_hooks(), 1, "{route:?}");
+        check_pairing(chat.messages()).unwrap();
+    }
+}
+
+/// One call at a time: an `Await` call still waiting for its turn when
+/// the running one cancels the run is never invoked; only running
+/// calls are waited for.
+#[tokio::test]
+async fn run_cancel_does_not_start_a_queued_await_call() {
+    for route in [Route::Inline, Route::Task] {
+        let token = CancellationToken::new();
+        let chunks = Arc::new(ToolResultChunks::default());
+        let mut first = Saves::new(route, Duration::from_millis(20));
+        first.name = "first";
+        first.cancel = Some(token.clone());
+        let first = Arc::new(first);
+        let mut second = Saves::new(route, Duration::from_millis(20));
+        second.name = "second";
+        let second = Arc::new(second);
+        let model = ScriptedModel::new([calls(&[("toolu_1", "first"), ("toolu_2", "second")])]);
+        let mut chat = Conversation::builder(model)
+            .tool_dyn(first.clone())
+            .tool_dyn(second.clone())
+            .tool_concurrency(1)
+            .middleware(chunks.clone())
+            .build()
+            .expect("build");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            chat.run_with_options("hi", route.options().cancellation(token)),
+        )
+        .await
+        .expect("the run ends once the awaited call returns")
+        .expect("aborts are Ok");
+
+        assert_eq!(
+            outcome.finish_reason,
+            FinishReason::Aborted(AbortReason::Cancelled),
+            "{route:?}"
+        );
+        assert_eq!(second.calls.load(Ordering::SeqCst), 0, "{route:?}");
+        let results = tool_results(&outcome.new_messages);
+        assert_eq!(text(&results[0].1), "saved", "{route:?}");
+        assert_not_run(&results[1].1, "cancelled by caller");
+        assert_eq!(chunks.marked(), ["toolu_1"], "{route:?}");
+        assert_eq!(chunks.closing_hooks(), 1, "{route:?}");
+        check_pairing(chat.messages()).unwrap();
+    }
+}
+
+/// Defers `toolu_d`; gates do not run again on resume.
+struct DefersD;
+
+#[async_trait]
+impl ChatMiddleware for DefersD {
+    async fn on_before_tool_call(&self, call: &ToolCallInfo, _: &Value) -> ToolDecision {
+        if call.call_id == "toolu_d" {
+            ToolDecision::Defer {
+                reason: "needs approval".into(),
+            }
+        } else {
+            ToolDecision::Continue
+        }
+    }
+}
+
+/// Resuming a suspension: an approved `Await` call that cancels the
+/// resumed run is waited for and keeps what it returned, marked
+/// cancelled, without the `after` hooks.
+#[tokio::test]
+async fn resumed_await_call_is_waited_for_when_the_run_is_cancelled() {
+    for route in [Route::Inline, Route::Task] {
+        let token = CancellationToken::new();
+        let chunks = Arc::new(ToolResultChunks::default());
+        let mut saves = Saves::new(route, Duration::from_millis(30));
+        saves.cancel = Some(token.clone());
+        let saves = Arc::new(saves);
+        let model = ScriptedModel::new([calls(&[("toolu_d", "saves")])]);
+        let mut chat = Conversation::builder(model)
+            .tool_dyn(saves.clone())
+            .middleware(Arc::new(DefersD))
+            .middleware(chunks.clone())
+            .build()
+            .expect("build");
+
+        let first = chat
+            .run_with_options("hi", route.options())
+            .await
+            .expect("suspends");
+        assert_eq!(first.finish_reason, FinishReason::Suspended, "{route:?}");
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            chat.resume_with_options(
+                [("toolu_d".into(), ResumeDecision::Approve)],
+                route.options().cancellation(token),
+            ),
+        )
+        .await
+        .expect("the run ends once the awaited call returns")
+        .expect("aborts are Ok");
+
+        assert_eq!(
+            outcome.finish_reason,
+            FinishReason::Aborted(AbortReason::Cancelled),
+            "{route:?}"
+        );
+        assert!(saves.finished(), "{route:?}");
+        let results = tool_results(chat.messages());
+        assert_eq!(results.len(), 1, "{route:?}");
+        assert_eq!(text(&results[0].1), "saved", "{route:?}");
+        assert_eq!(chunks.marked(), ["toolu_d"], "{route:?}");
+        assert_eq!(chunks.after_hooks(), 0, "{route:?}");
+        assert_eq!(chunks.closing_hooks(), 2, "{route:?}");
+        check_pairing(chat.messages()).unwrap();
+    }
 }
