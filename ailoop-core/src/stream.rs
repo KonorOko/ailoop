@@ -202,9 +202,14 @@ pub enum StreamChunk {
     /// **after** [`Self::ToolCallFinished`] and before the next
     /// provider turn picks up the result. Also emitted, with an error
     /// reply synthesized by the engine, for every
-    /// [`Self::ToolCallMalformed`], and for every call a run aborted
+    /// [`Self::ToolCallMalformed`], for every call a run aborted
     /// before running (`"Tool not run: the run was aborted (<reason>)"`),
-    /// so each call of a step gets exactly one `ToolResult`.
+    /// and for every call a run aborted while it ran (`"the run was
+    /// aborted (<reason>) while it ran; it may have partly completed"`),
+    /// so each call of a step gets exactly one `ToolResult`. A call
+    /// that had already returned when the run aborted keeps its result,
+    /// without the `after` hooks it had not reached (see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]).
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.
