@@ -7,7 +7,7 @@
 //! `CancelPolicy::Await` is waited for, and what it returns is its
 //! result.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,12 +89,14 @@ impl ToolDyn for Hang {
 }
 
 /// A non-idempotent edit with `CancelPolicy::Await`: writes the first
-/// half to `file`, signals, waits for its token, then writes the second
-/// half and reports the edit applied. With `stall`, it never gets to
-/// the second half once cancelled.
+/// half to `file`, signals `started`, waits for its token, signals
+/// `saw_cancel`, then writes the second half and reports the edit
+/// applied. With `stall`, it never gets to the second half once
+/// cancelled.
 #[derive(Default)]
 struct Edit {
     started: Notify,
+    saw_cancel: Notify,
     file: Arc<Mutex<String>>,
     stall: bool,
 }
@@ -114,6 +116,7 @@ impl ToolDyn for Edit {
         self.file.lock().unwrap().push_str("first half");
         self.started.notify_one();
         ctx.cancellation().cancelled().await;
+        self.saw_cancel.notify_one();
         if self.stall {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
@@ -740,8 +743,8 @@ impl ChatMiddleware for Closes {
     }
 }
 
-/// A run abort while the engine waits for a cancelled `Await` call
-/// still drops it: the call is answered as aborted while running, not
+/// A run abort while the engine waits for a cancelled `Await` call (the
+/// tool has seen its token) still drops it: the call is answered as aborted while running, not
 /// marked cancelled, and each middleware gets one closing hook.
 #[tokio::test]
 async fn run_abort_while_awaiting_a_cancelled_call_drops_it() {
@@ -763,7 +766,7 @@ async fn run_abort_while_awaiting_a_cancelled_call_drops_it() {
         tokio::spawn(async move {
             edit.started.notified().await;
             assert!(control.cancel_tool("t1"));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            edit.saw_cancel.notified().await;
             caller.cancel();
         })
     };
@@ -785,4 +788,227 @@ async fn run_abort_while_awaiting_a_cancelled_call_drops_it() {
     );
     assert!(!cancelled_of(&chunks, "t1"));
     assert_eq!(closes.count.load(Ordering::SeqCst), 1);
+}
+
+/// `Await` tool: counts its calls, signals `started`, waits for its
+/// token if `watch_token` and signals `saw_cancel`, then returns an
+/// error result after `tail` (or never).
+struct Slow {
+    started: Notify,
+    saw_cancel: Notify,
+    finished: AtomicBool,
+    calls: AtomicUsize,
+    tail: Option<Duration>,
+    watch_token: bool,
+}
+
+impl Slow {
+    fn new(tail: Option<Duration>, watch_token: bool) -> Self {
+        Self {
+            started: Notify::new(),
+            saw_cancel: Notify::new(),
+            finished: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            tail,
+            watch_token,
+        }
+    }
+}
+
+const REAL_FAILURE: &str = "real failure after cancel";
+
+#[async_trait::async_trait]
+impl ToolDyn for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition("slow")
+    }
+    fn cancel_policy(&self) -> CancelPolicy {
+        CancelPolicy::Await
+    }
+    async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        if self.watch_token {
+            ctx.cancellation().cancelled().await;
+            self.saw_cancel.notify_one();
+        }
+        match self.tail {
+            Some(tail) => tokio::time::sleep(tail).await,
+            None => std::future::pending::<()>().await,
+        }
+        self.finished.store(true, Ordering::SeqCst);
+        ToolResultContent::error(REAL_FAILURE)
+    }
+}
+
+/// How many `ToolResult` chunks the call got.
+fn count_results(chunks: &[StreamChunk], call: &str) -> usize {
+    chunks
+        .iter()
+        .filter(|c| matches!(c, StreamChunk::ToolResult { call_id, .. } if call_id == call))
+        .count()
+}
+
+/// The timeout fires while the engine waits for a cancelled `Await`
+/// call: the run aborts and drops it, the call gets one result, not
+/// marked cancelled, and each middleware one closing hook.
+#[tokio::test]
+async fn timeout_while_awaiting_a_cancelled_call_aborts() {
+    let control = RunControl::new();
+    let slow = Arc::new(Slow::new(None, true));
+    let mut registry = ToolRegistry::new();
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
+    let closes = Arc::new(Closes::default());
+    let mut config = config(&control, vec![closes.clone()]);
+    config.timeout = Some(Duration::from_millis(300));
+    let saw_cancel = {
+        let (control, slow) = (control.clone(), slow.clone());
+        tokio::spawn(async move {
+            slow.started.notified().await;
+            assert!(control.cancel_tool("t1"));
+            slow.saw_cancel.notified().await;
+        })
+    };
+    let chunks = collect(&model, &registry, config).await;
+    tokio::time::timeout(Duration::from_secs(1), saw_cancel)
+        .await
+        .expect("the engine never got to the wait")
+        .unwrap();
+
+    assert!(!slow.finished.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            finish_reason(&chunks),
+            FinishReason::Aborted(AbortReason::Timeout(_))
+        ),
+        "{:?}",
+        finish_reason(&chunks)
+    );
+    assert!(result_of(&chunks, "t1").is_error);
+    assert!(!cancelled_of(&chunks, "t1"));
+    assert_eq!(count_results(&chunks, "t1"), 1);
+    assert_eq!(closes.count.load(Ordering::SeqCst), 1);
+}
+
+/// An `Await` tool that never looks at its token is still waited for,
+/// and an error result it returns is recorded as-is (not replaced by
+/// the engine's text), marked cancelled; `after` sees it once.
+#[tokio::test]
+async fn await_tool_ignoring_its_token_is_waited_for_and_its_error_kept() {
+    let control = RunControl::new();
+    let slow = Arc::new(Slow::new(Some(Duration::from_millis(150)), false));
+    let mut registry = ToolRegistry::new();
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
+    let hooks = Arc::new(Hooks::default());
+    let closes = Arc::new(Closes::default());
+    let canceller = {
+        let (control, slow) = (control.clone(), slow.clone());
+        tokio::spawn(async move {
+            slow.started.notified().await;
+            assert!(control.cancel_tool("t1"));
+        })
+    };
+    let chunks = collect(
+        &model,
+        &registry,
+        config(&control, vec![hooks.clone(), closes.clone()]),
+    )
+    .await;
+    canceller.await.unwrap();
+
+    assert!(slow.finished.load(Ordering::SeqCst));
+    assert_error(result_of(&chunks, "t1"), REAL_FAILURE);
+    assert!(cancelled_of(&chunks, "t1"));
+    assert_eq!(count_results(&chunks, "t1"), 1);
+    let after = hooks.after.lock().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].1.as_text(), Some(REAL_FAILURE));
+    assert!(matches!(finish_reason(&chunks), FinishReason::EndTurn));
+    assert_eq!(closes.count.load(Ordering::SeqCst), 1);
+}
+
+/// Cancelled during its `before` hooks, an `Await` tool is not invoked
+/// (nothing to wait for), its hooks pair up and the chunk is marked.
+#[tokio::test]
+async fn await_tool_cancelled_in_before_hooks_is_not_invoked() {
+    let control = RunControl::new();
+    let slow = Arc::new(Slow::new(None, true));
+    let mut registry = ToolRegistry::new();
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
+    let hooks = Arc::new(Hooks {
+        cancel_in_before: Some(control.clone()),
+        ..Hooks::default()
+    });
+    let chunks = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect(&model, &registry, config(&control, vec![hooks.clone()])),
+    )
+    .await
+    .expect("must not wait for a tool never invoked");
+
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 0);
+    assert_error(result_of(&chunks, "t1"), NOT_RUN);
+    assert!(cancelled_of(&chunks, "t1"));
+    assert_eq!(hooks.before.lock().unwrap().len(), 1);
+    assert_eq!(hooks.after.lock().unwrap().len(), 1);
+}
+
+/// Without any `cancel_tool`, an `Await` tool that finishes is not
+/// marked cancelled.
+#[tokio::test]
+async fn await_tool_not_cancelled_is_not_marked() {
+    let control = RunControl::new();
+    let slow = Arc::new(Slow::new(Some(Duration::from_millis(1)), false));
+    let mut registry = ToolRegistry::new();
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
+    let chunks = collect(&model, &registry, config(&control, vec![])).await;
+
+    assert_error(result_of(&chunks, "t1"), REAL_FAILURE);
+    assert!(!cancelled_of(&chunks, "t1"));
+}
+
+/// Cancels the run from its `before` hook and lets the call go on.
+struct CancelRunInBefore(CancellationToken);
+
+#[async_trait::async_trait]
+impl ChatMiddleware for CancelRunInBefore {
+    async fn on_before_tool_call(&self, _: &ToolCallInfo, _: &Value) -> ToolDecision {
+        self.0.cancel();
+        ToolDecision::Continue
+    }
+}
+
+/// A run cancellation (not `cancel_tool`) landing at the end of a
+/// call's `before` hooks fires the call's token too, but it is an
+/// abort: the call is answered as not run by the abort, not marked
+/// cancelled.
+#[tokio::test]
+async fn run_cancel_during_before_hooks_is_not_marked_cancelled() {
+    let control = RunControl::new();
+    let slow = Arc::new(Slow::new(None, true));
+    let mut registry = ToolRegistry::new();
+    registry.register(slow.clone()).unwrap();
+    let model = ScriptedModel::new([tool_calls_turn(&[("t1", "slow")]), text_turn("done")]);
+    let caller = CancellationToken::new();
+    let mut config = config(&control, vec![Arc::new(CancelRunInBefore(caller.clone()))]);
+    config.cancellation = Some(caller.clone());
+    let chunks = collect(&model, &registry, config).await;
+
+    assert_eq!(
+        finish_reason(&chunks),
+        FinishReason::Aborted(AbortReason::Cancelled)
+    );
+    assert_eq!(slow.calls.load(Ordering::SeqCst), 0);
+    assert_error(
+        result_of(&chunks, "t1"),
+        "Tool not run: the run was aborted (cancelled by caller)",
+    );
+    assert!(!cancelled_of(&chunks, "t1"));
 }

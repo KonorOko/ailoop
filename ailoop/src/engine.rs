@@ -506,6 +506,16 @@ fn cancelled_while_running() -> ToolResultContent {
     )
 }
 
+/// Whether `RunControl::cancel_tool` stopped the call with `token`: the
+/// token fired while the run's `tool_cancellation`, its parent, did
+/// not (that is the run being cancelled, an abort).
+fn stopped_by_cancel_tool(
+    token: &CancellationToken,
+    tool_cancellation: &CancellationToken,
+) -> bool {
+    token.is_cancelled() && !tool_cancellation.is_cancelled()
+}
+
 /// The `ToolResult` chunk of a call, with `cancelled` set for a call
 /// `RunControl::cancel_tool` stopped.
 fn tool_result_chunk(
@@ -1464,7 +1474,7 @@ fn run_engine<'a, M: CompletionModel>(
                         // Cancelled through `RunControl::cancel_tool` before
                         // its turn came: like a rejection, no hook fires.
                         PendingCall::Run { id, .. }
-                            if call_tokens.get(&id).is_some_and(CancellationToken::is_cancelled) =>
+                            if call_tokens.get(&id).is_some_and(|token| stopped_by_cancel_tool(token, &tool_cancellation)) =>
                         {
                             PendingCall::Cancelled { id, content: cancelled_before_run() }
                         }
@@ -1497,7 +1507,7 @@ fn run_engine<'a, M: CompletionModel>(
                                 .cloned()
                                 .unwrap_or_else(|| tool_cancellation.child_token());
                             let call = ToolCallInfo::new(run_id.clone(), step_id.clone(), id.clone(), name.clone());
-                            let cancelled = matches!(decision, ResumeDecision::Approve) && token.is_cancelled();
+                            let cancelled = matches!(decision, ResumeDecision::Approve) && stopped_by_cancel_tool(&token, &tool_cancellation);
                             let content = match decision {
                                 // Nothing to run, so a cancelled token changes nothing.
                                 ResumeDecision::Answer { content } => Some(content),
@@ -1537,7 +1547,7 @@ fn run_engine<'a, M: CompletionModel>(
                             &mut abort_fut,
                         ).await,
                     };
-                    let cancelled = matches!(decision, Ok(ToolDecision::Continue)) && token.is_cancelled();
+                    let cancelled = matches!(decision, Ok(ToolDecision::Continue)) && stopped_by_cancel_tool(&token, &tool_cancellation);
                     let content = match decision {
                         // Cancelled while its `before` hooks ran: the tool is
                         // not invoked, but the `after` hooks still pair up.
