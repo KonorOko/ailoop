@@ -378,7 +378,7 @@ async fn run_finished_chunk(
 /// one too, in order, and its `ToolResult` chunk goes out through
 /// `on_chunk_mut` / `on_chunk`. A call that has its result
 /// ([`PendingCall::Hooked`]) first goes through its `after` hooks
-/// ([`close_after_hooks`]); the others get no tool hook (the tool never
+/// ([`run_after_hooks`]); the others get no tool hook (the tool never
 /// ran, or the abort stopped it). The hooks of the whole step share one
 /// deadline, [`CLOSE_DEADLINE`] from [`RunGuard::start_closing`], which
 /// the caller may have called already. The step's results are stored,
@@ -426,9 +426,15 @@ async fn abort_step(
                 cancelled,
                 raw,
             } => {
-                let content =
-                    close_after_hooks(middlewares, &call, &args, content, raw, &reason, closes_at)
-                        .await;
+                let (content, _) = run_after_hooks(
+                    guard,
+                    &call,
+                    &args,
+                    content,
+                    raw,
+                    HookRace::Closing(reason.clone(), closes_at),
+                )
+                .await;
                 if moved {
                     let chunk = StreamChunk::tool_backgrounded(
                         run_id.clone(),
@@ -561,10 +567,67 @@ async fn through_chunk_hooks(
     chunk
 }
 
-/// Runs the `after` hooks of a call whose step the run aborts, until
-/// `closes_at`: every `_mut` hook in order, then every observer, none
-/// of them started once the deadline passed. A hook that is still
-/// running at the deadline is let go of.
+/// Where the `after` hooks of a call stand against the run's abort.
+enum HookRace<'a> {
+    /// The step is not closing: each hook races the run's abort future,
+    /// and the one the abort lands in goes on running under the
+    /// deadline that starts then.
+    Open(&'a mut AbortFuture),
+    /// The step is closing for `reason`, and its hooks run out of time
+    /// at the instant.
+    Closing(AbortReason, tokio::time::Instant),
+}
+
+impl HookRace<'_> {
+    fn reason(&self) -> Option<AbortReason> {
+        match self {
+            Self::Open(_) => None,
+            Self::Closing(reason, _) => Some(reason.clone()),
+        }
+    }
+}
+
+/// Polls one `after` hook until it ends. Returns the reason of the abort
+/// if it did not: the deadline of a closing step passed, so the hook is
+/// let go of (and one that has not started when the deadline already
+/// passed never starts).
+///
+/// While the step is open the hook races the abort. If the abort wins,
+/// the step starts closing there and then, and the same `hook` goes on
+/// under the deadline: it is neither dropped nor created again.
+async fn drive_after_hook(
+    guard: &RunGuard,
+    hook: impl Future<Output = ()>,
+    race: &mut HookRace<'_>,
+) -> Result<(), AbortReason> {
+    if let HookRace::Closing(reason, closes_at) = race
+        && tokio::time::Instant::now() >= *closes_at
+    {
+        return Err(reason.clone());
+    }
+    let mut hook = std::pin::pin!(hook);
+    if let HookRace::Open(abort) = race {
+        let aborted = tokio::select! {
+            biased;
+            reason = &mut **abort => reason,
+            () = &mut hook => return Ok(()),
+        };
+        *race = HookRace::Closing(aborted, guard.start_closing());
+    }
+    match race {
+        HookRace::Closing(reason, closes_at) => tokio::time::timeout_at(*closes_at, hook)
+            .await
+            .map_err(|_| reason.clone()),
+        HookRace::Open(_) => Ok(()),
+    }
+}
+
+/// Runs the `after` hooks of one call: every `_mut` hook in order, then
+/// every observer. Returns the call's content and, if the run's abort
+/// came during them, its reason. The step's closing rules apply from the
+/// abort on (and for the whole call if `race` is [`HookRace::Closing`]):
+/// no hook starts once the deadline passed, and one still running at the
+/// deadline is let go of.
 ///
 /// A `_mut` hook that did not finish leaves `content` as the last one
 /// that finished left it, with no half-made edit. If `raw` (the content
@@ -573,38 +636,29 @@ async fn through_chunk_hooks(
 /// [`withheld_result`] instead, and no observer runs. With every `_mut`
 /// hook finished the transformed `content` stays, whatever the
 /// observers did.
-async fn close_after_hooks(
-    middlewares: &[Arc<dyn ChatMiddleware>],
+async fn run_after_hooks(
+    guard: &RunGuard,
     call: &ToolCallInfo,
     args: &Value,
     mut content: ToolResultContent,
     raw: bool,
-    reason: &AbortReason,
-    closes_at: tokio::time::Instant,
-) -> ToolResultContent {
-    for mw in middlewares {
+    mut race: HookRace<'_>,
+) -> (ToolResultContent, Option<AbortReason>) {
+    for mw in guard.middlewares() {
         let saved = (!raw).then(|| content.clone());
-        let finished = tokio::time::Instant::now() < closes_at
-            && tokio::time::timeout_at(
-                closes_at,
-                mw.on_after_tool_call_mut(call, args, &mut content),
-            )
-            .await
-            .is_ok();
-        if !finished {
-            return saved.unwrap_or_else(|| withheld_result(reason));
+        let hook = mw.on_after_tool_call_mut(call, args, &mut content);
+        if let Err(reason) = drive_after_hook(guard, hook, &mut race).await {
+            let content = saved.unwrap_or_else(|| withheld_result(&reason));
+            return (content, Some(reason));
         }
     }
-    for mw in middlewares {
-        if tokio::time::Instant::now() >= closes_at
-            || tokio::time::timeout_at(closes_at, mw.on_after_tool_call(call, args, &content))
-                .await
-                .is_err()
-        {
+    for mw in guard.middlewares() {
+        let hook = mw.on_after_tool_call(call, args, &content);
+        if drive_after_hook(guard, hook, &mut race).await.is_err() {
             break;
         }
     }
-    content
+    (content, race.reason())
 }
 
 /// The result recorded for a deferred call denied on resume.
@@ -1971,34 +2025,16 @@ fn run_engine<'a, M: CompletionModel>(
                             held.push(slot.into_unanswered());
                             continue;
                         }
-                        Slot::Gated { id, args, call, content, moved, cancelled, .. } => {
-                            let mut content = content.unwrap_or_else(|| {
+                        Slot::Gated { id, args, call, content, moved, cancelled, raw, .. } => {
+                            let content = content.unwrap_or_else(|| {
                                 ToolResultContent::error("Tool not run: no result was recorded")
                             });
                             // Output-transform phase: every `_mut` runs before any
                             // observer, so observers and the engine's emitted
                             // `ToolResult` chunk all see the same mutated result.
-                            let mut abort_reason = None;
-                            for mw in &config.middlewares {
-                                if let Err(reason) = race_abort(
-                                    mw.on_after_tool_call_mut(&call, &args, &mut content),
-                                    &mut abort_fut,
-                                ).await {
-                                    abort_reason = Some(reason);
-                                    break;
-                                }
-                            }
-                            if abort_reason.is_none() {
-                                for mw in &config.middlewares {
-                                    if let Err(reason) = race_abort(
-                                        mw.on_after_tool_call(&call, &args, &content),
-                                        &mut abort_fut,
-                                    ).await {
-                                        abort_reason = Some(reason);
-                                        break;
-                                    }
-                                }
-                            }
+                            let (content, abort_reason) = run_after_hooks(
+                                &guard, &call, &args, content, raw, HookRace::Open(&mut abort_fut),
+                            ).await;
                             if let Some(reason) = abort_reason {
                                 let current = if moved {
                                     PendingCall::Backgrounded { id, content }
@@ -2604,8 +2640,8 @@ enum PendingCall {
         args: Value,
         decision: ResumeDecision,
     },
-    /// Moved to the background before its `after` hooks ran, in a step
-    /// the run leaves: answered with its provisional result.
+    /// Moved to the background, in a step the run leaves, its `after`
+    /// hooks already run: answered with its provisional result.
     Backgrounded {
         id: String,
         content: ToolResultContent,

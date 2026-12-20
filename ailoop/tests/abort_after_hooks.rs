@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ailoop::{
-    AbortReason, CancelPolicy, CancellationToken, ChatMiddleware, Conversation, FinishReason,
-    Message, ResumeDecision, RunControl, RunFinishedInfo, RunOptions, RunOutcome, Sanitize,
-    StreamChunk, ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent,
+    AbortReason, CancelPolicy, CancellationToken, ChatMiddleware, ChatRequest, ContinueDecision,
+    Conversation, FinishReason, HookAction, Message, ResumeDecision, RunControl, RunErrorInfo,
+    RunFinishedInfo, RunId, RunOptions, RunOutcome, RunStartInfo, Sanitize, StepInfo, StreamChunk,
+    ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent, TurnEndInfo,
     UserBlock,
 };
 use ailoop_core::testing::ScriptedModel;
@@ -257,6 +258,26 @@ struct Probe {
     edit_then_hang_mut: Vec<&'static str>,
     /// Calls whose observer never ends.
     hang_observer: Vec<&'static str>,
+    /// Extra time a call's `_mut` hook waits before it redacts.
+    mut_delays: Vec<(&'static str, Duration)>,
+    /// How long a call's observer waits before it ends.
+    observer_delays: Vec<(&'static str, Duration)>,
+    /// The run's token, which the hooks of `cancel_in_mut` and
+    /// `cancel_in_observer` cancel as they start.
+    token: Option<CancellationToken>,
+    cancel_in_mut: Vec<&'static str>,
+    cancel_in_observer: Vec<&'static str>,
+    /// Calls whose `before` hook cancels the run's token and never ends.
+    hang_before_cancelling: Vec<&'static str>,
+    /// Calls whose `before` hook never ends.
+    hang_before: Vec<&'static str>,
+    /// Appended to the text of every result by the `_mut` hook, to tell
+    /// what each middleware did.
+    suffix: &'static str,
+    /// `"mut:<name>:<id>"` and `"observer:<name>:<id>"`, in the order the
+    /// hooks started, in a log shared between probes.
+    name: &'static str,
+    order: Option<Arc<Mutex<Vec<String>>>>,
     /// The token a tool saw, to check from the first `_mut` hook.
     watch: Option<Arc<Returns>>,
     /// Cancels this token when the chunk of the call arrives.
@@ -269,7 +290,7 @@ struct Probe {
     /// `"backgrounded:<id>"` and `"result:<id>"`, in the order they came.
     events: Mutex<Vec<String>>,
     cancelled_when_first_hook_ran: Mutex<Vec<bool>>,
-    closing: AtomicUsize,
+    observer_done: Mutex<Vec<String>>,
 }
 
 impl Probe {
@@ -278,6 +299,9 @@ impl Probe {
     }
     fn mut_done(&self) -> Vec<String> {
         self.mut_done.lock().unwrap().clone()
+    }
+    fn observer_done(&self) -> Vec<String> {
+        self.observer_done.lock().unwrap().clone()
     }
     fn observed_ids(&self) -> Vec<String> {
         self.observed
@@ -315,6 +339,12 @@ impl ChatMiddleware for Probe {
         if self.cancel_in_before.contains(&id) {
             self.control.as_ref().unwrap().cancel_tool(id);
         }
+        if self.hang_before_cancelling.contains(&id) {
+            self.token.as_ref().expect("a token").cancel();
+        }
+        if self.hang_before.contains(&id) || self.hang_before_cancelling.contains(&id) {
+            std::future::pending::<()>().await;
+        }
         if self.skip.contains(&id) {
             ToolDecision::Skip {
                 reason: "nope".into(),
@@ -336,12 +366,21 @@ impl ChatMiddleware for Probe {
     ) {
         let id = call.call_id.as_str();
         self.mut_started.lock().unwrap().push(id.to_string());
+        if let Some(order) = &self.order {
+            order
+                .lock()
+                .unwrap()
+                .push(format!("mut:{}:{id}", self.name));
+        }
         if let Some(returns) = &self.watch {
             let token = returns.token.lock().unwrap().clone().expect("tool ran");
             self.cancelled_when_first_hook_ran
                 .lock()
                 .unwrap()
                 .push(token.is_cancelled());
+        }
+        if self.cancel_in_mut.contains(&id) {
+            self.token.as_ref().expect("a token").cancel();
         }
         if self.edit_then_hang_mut.contains(&id) {
             if let Some(ToolResultBlock::Text { text }) = result.blocks.first_mut() {
@@ -352,12 +391,18 @@ impl ChatMiddleware for Probe {
         if self.hang_mut.contains(&id) {
             std::future::pending::<()>().await;
         }
-        if !self.mut_delay.is_zero() {
-            tokio::time::sleep(self.mut_delay).await;
+        let extra = self
+            .mut_delays
+            .iter()
+            .find(|(call, _)| *call == id)
+            .map_or(Duration::ZERO, |(_, delay)| *delay);
+        if !(self.mut_delay + extra).is_zero() {
+            tokio::time::sleep(self.mut_delay + extra).await;
         }
         for block in &mut result.blocks {
             if let ToolResultBlock::Text { text } = block {
                 *text = text.replace(SECRET, REDACTED);
+                text.push_str(self.suffix);
             }
         }
         self.mut_done.lock().unwrap().push(id.to_string());
@@ -368,9 +413,26 @@ impl ChatMiddleware for Probe {
             .lock()
             .unwrap()
             .push((call.call_id.clone(), result.clone()));
-        if self.hang_observer.contains(&call.call_id.as_str()) {
+        let id = call.call_id.as_str();
+        if let Some(order) = &self.order {
+            order
+                .lock()
+                .unwrap()
+                .push(format!("observer:{}:{id}", self.name));
+        }
+        if self.cancel_in_observer.contains(&id) {
+            self.token.as_ref().expect("a token").cancel();
+        }
+        if self.hang_observer.contains(&id) {
             std::future::pending::<()>().await;
         }
+        if let Some((_, delay)) = self.observer_delays.iter().find(|(call, _)| *call == id) {
+            tokio::time::sleep(*delay).await;
+        }
+        self.observer_done
+            .lock()
+            .unwrap()
+            .push(call.call_id.clone());
     }
 
     async fn on_chunk(&self, chunk: &StreamChunk) {
@@ -406,9 +468,83 @@ impl ChatMiddleware for Probe {
             _ => {}
         }
     }
+}
 
-    async fn on_run_finished(&self, _: &RunFinishedInfo<'_>) {
-        self.closing.fetch_add(1, Ordering::SeqCst);
+/// Wraps a middleware and counts the closing hooks it receives
+/// (`on_run_finished`, `on_run_error` and `on_run_dropped`): a run must
+/// give each middleware exactly one.
+struct Counted {
+    inner: Arc<dyn ChatMiddleware>,
+    closings: AtomicUsize,
+}
+
+impl Counted {
+    fn new(inner: Arc<dyn ChatMiddleware>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            closings: AtomicUsize::new(0),
+        })
+    }
+
+    fn assert_closed_once(&self, which: usize) {
+        assert_eq!(
+            self.closings.load(Ordering::SeqCst),
+            1,
+            "middleware {which} must get exactly one closing hook"
+        );
+    }
+}
+
+#[async_trait]
+impl ChatMiddleware for Counted {
+    async fn on_run_started(&self, run: &RunStartInfo<'_>) -> HookAction {
+        self.inner.on_run_started(run).await
+    }
+    async fn on_chat_request(&self, step: &StepInfo, req: &mut ChatRequest) {
+        self.inner.on_chat_request(step, req).await;
+    }
+    async fn on_chunk(&self, chunk: &StreamChunk) {
+        self.inner.on_chunk(chunk).await;
+    }
+    async fn on_chunk_mut(&self, chunk: &mut StreamChunk) {
+        self.inner.on_chunk_mut(chunk).await;
+    }
+    async fn on_run_finished(&self, run: &RunFinishedInfo<'_>) {
+        self.closings.fetch_add(1, Ordering::SeqCst);
+        self.inner.on_run_finished(run).await;
+    }
+    async fn on_turn_end(&self, turn: &TurnEndInfo<'_>) -> ContinueDecision {
+        self.inner.on_turn_end(turn).await
+    }
+    async fn on_run_error(&self, run: &RunErrorInfo<'_>) {
+        self.closings.fetch_add(1, Ordering::SeqCst);
+        self.inner.on_run_error(run).await;
+    }
+    fn on_run_dropped(&self, run_id: &RunId) {
+        self.closings.fetch_add(1, Ordering::SeqCst);
+        self.inner.on_run_dropped(run_id);
+    }
+    async fn on_before_tool_call(&self, call: &ToolCallInfo, args: &Value) -> ToolDecision {
+        self.inner.on_before_tool_call(call, args).await
+    }
+    async fn on_before_tool_call_mut(&self, call: &ToolCallInfo, args: &mut Value) {
+        self.inner.on_before_tool_call_mut(call, args).await;
+    }
+    async fn on_after_tool_call(
+        &self,
+        call: &ToolCallInfo,
+        args: &Value,
+        result: &ToolResultContent,
+    ) {
+        self.inner.on_after_tool_call(call, args, result).await;
+    }
+    async fn on_after_tool_call_mut(
+        &self,
+        call: &ToolCallInfo,
+        args: &Value,
+        result: &mut ToolResultContent,
+    ) {
+        self.inner.on_after_tool_call_mut(call, args, result).await;
     }
 }
 
@@ -492,8 +628,9 @@ async fn run_aborted(
     for tool in tools {
         builder = builder.tool_dyn(tool);
     }
-    for middleware in middlewares {
-        builder = builder.middleware(middleware);
+    let counted: Vec<Arc<Counted>> = middlewares.into_iter().map(Counted::new).collect();
+    for middleware in &counted {
+        builder = builder.middleware(middleware.clone());
     }
     let mut chat = builder.build().expect("build");
     let start = Instant::now();
@@ -509,6 +646,9 @@ async fn run_aborted(
             Abort::Timeout => AbortReason::Timeout(TIMEOUT),
         })
     );
+    for (which, middleware) in counted.iter().enumerate() {
+        middleware.assert_closed_once(which);
+    }
     Ran {
         outcome,
         chat,
@@ -524,23 +664,38 @@ async fn run_probe(
     call_list: &[(&str, &str)],
     extra: Vec<Arc<dyn ToolDyn>>,
 ) -> (Ran, Arc<Probe>) {
+    let (ran, mut probes) = run_probes(abort, vec![probe], call_list, extra).await;
+    (ran, probes.remove(0))
+}
+
+/// [`run_probe`] with one or more middlewares, in order. Each gets the
+/// run's token as its own.
+async fn run_probes(
+    abort: Abort,
+    probes: Vec<Probe>,
+    call_list: &[(&str, &str)],
+    extra: Vec<Arc<dyn ToolDyn>>,
+) -> (Ran, Vec<Arc<Probe>>) {
     let token = CancellationToken::new();
-    let probe = Arc::new(probe);
-    let returns: Arc<dyn ToolDyn> = match &probe.watch {
+    let probes: Vec<Arc<Probe>> = probes
+        .into_iter()
+        .map(|mut probe| {
+            probe.token = Some(token.clone());
+            Arc::new(probe)
+        })
+        .collect();
+    let returns: Arc<dyn ToolDyn> = match &probes[0].watch {
         Some(watched) => watched.clone(),
         None => Arc::new(Returns::default()),
     };
     let mut tools: Vec<Arc<dyn ToolDyn>> = vec![returns, abort.stall(&token)];
     tools.extend(extra);
-    let ran = run_aborted(
-        abort,
-        abort.options(&token),
-        tools,
-        vec![probe.clone()],
-        call_list,
-    )
-    .await;
-    (ran, probe)
+    let middlewares: Vec<Arc<dyn ChatMiddleware>> = probes
+        .iter()
+        .map(|probe| probe.clone() as Arc<dyn ChatMiddleware>)
+        .collect();
+    let ran = run_aborted(abort, abort.options(&token), tools, middlewares, call_list).await;
+    (ran, probes)
 }
 
 fn assert_paired(ran: &Ran) {
@@ -581,7 +736,6 @@ async fn returned_calls_pass_through_the_hooks(abort: Abort) {
     assert_eq!(probe.mut_done(), ["a", "b"]);
     assert_eq!(probe.observed_ids(), ["a", "b"]);
     assert_eq!(probe.chunk_results(), ran.results());
-    assert_eq!(probe.closing.load(Ordering::SeqCst), 1);
     assert_eq!(ran.closing_took, Duration::ZERO);
     assert_paired(&ran);
 }
@@ -621,7 +775,6 @@ async fn await_call_the_cancellation_waited_for_passes_through_the_hooks() {
     assert_eq!(probe.observed_ids(), ["b", "w"]);
     assert_eq!(probe.marked(), ["w"]);
     assert_eq!(probe.chunk_results(), ran.results());
-    assert_eq!(probe.closing.load(Ordering::SeqCst), 1);
     assert_paired(&ran);
 }
 
@@ -645,7 +798,6 @@ async fn skipped_call_passes_through_the_hooks(abort: Abort) {
     assert_eq!(probe.mut_done(), ["s"]);
     assert_eq!(probe.observed_ids(), ["s"]);
     assert_eq!(probe.chunk_results(), ran.results());
-    assert_eq!(probe.closing.load(Ordering::SeqCst), 1);
     assert_paired(&ran);
 }
 
@@ -798,10 +950,15 @@ async fn moved_call_passes_through_the_hooks_on_timeout() {
 /// A resumed step the run's cancellation aborts after its first call:
 /// the next call, decided on resume, keeps what the decision gave and
 /// goes through the hooks. The calls after it are answered as not run.
-async fn resumed_call_passes_through_the_hooks(decision: ResumeDecision, expected: &str) {
+async fn resumed_call_passes_through_the_hooks(
+    decision: ResumeDecision,
+    expected: &str,
+    hang: bool,
+) {
     let token = CancellationToken::new();
     let probe = Arc::new(Probe {
         defer: vec!["d1", "d2"],
+        hang_mut: if hang { vec!["d2"] } else { vec![] },
         ..Probe::default()
     });
     let model = ScriptedModel::new([calls(&[
@@ -809,14 +966,16 @@ async fn resumed_call_passes_through_the_hooks(decision: ResumeDecision, expecte
         ("d2", "returns"),
         ("q", "returns"),
     ])]);
+    let counted = Counted::new(probe.clone());
     let mut chat = Conversation::builder(model)
         .tool_dyn(Arc::new(Returns::default()))
         .tool_concurrency(3)
-        .middleware(probe.clone())
+        .middleware(counted.clone())
         .build()
         .expect("build");
     let first = chat.run("hi").await.expect("suspends");
     assert_eq!(first.finish_reason, FinishReason::Suspended);
+    assert_eq!(counted.closings.load(Ordering::SeqCst), 1);
     *probe.cancel_on_result.lock().unwrap() = Some(("d1", token.clone()));
     let observed_before = probe.observed_ids().len();
 
@@ -845,7 +1004,12 @@ async fn resumed_call_passes_through_the_hooks(decision: ResumeDecision, expecte
     assert_eq!(text(&results[1].1), expected);
     assert_eq!(text(&results[2].1), REDACTED, "answered in the first run");
     let observed: Vec<String> = probe.observed_ids().split_off(observed_before);
-    assert_eq!(observed, ["d1", "d2"]);
+    assert_eq!(observed, if hang { vec!["d1"] } else { vec!["d1", "d2"] });
+    assert_eq!(
+        counted.closings.load(Ordering::SeqCst),
+        2,
+        "one closing hook for each of the two runs"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -853,16 +1017,38 @@ async fn call_answered_on_resume_passes_through_the_hooks_when_the_run_is_cancel
     resumed_call_passes_through_the_hooks(
         ResumeDecision::answer(ToolResultContent::text(SECRET)),
         REDACTED,
+        false,
     )
     .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn call_denied_on_resume_passes_through_the_hooks_when_the_run_is_cancelled() {
-    resumed_call_passes_through_the_hooks(ResumeDecision::deny("no"), "Tool denied: no").await;
+    resumed_call_passes_through_the_hooks(ResumeDecision::deny("no"), "Tool denied: no", false)
+        .await;
 }
 
-/// No middleware to run, so nothing is withheld or changed.
+/// The same, with the `_mut` hook of the call hanging: what the decision
+/// answered goes out as the fixed text, but a denial the engine wrote
+/// stays.
+#[tokio::test(start_paused = true)]
+async fn answer_on_resume_is_withheld_when_its_hook_hangs() {
+    resumed_call_passes_through_the_hooks(
+        ResumeDecision::answer(ToolResultContent::text(SECRET)),
+        &withheld(&AbortReason::Cancelled.to_string()),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn denial_on_resume_stays_when_its_hook_hangs() {
+    resumed_call_passes_through_the_hooks(ResumeDecision::deny("no"), "Tool denied: no", true)
+        .await;
+}
+
+/// No middlewares of the user's to run (the builder's own does not touch
+/// results), so nothing is withheld or changed.
 #[tokio::test(start_paused = true)]
 async fn a_batch_without_middlewares_keeps_what_returned() {
     for abort in [Abort::Cancel, Abort::Timeout] {
@@ -935,7 +1121,6 @@ async fn hanging_mut_hook_withholds_what_it_did_not_process(abort: Abort) {
         assert!(!format!("{content:?}").contains(SECRET));
     }
     assert!(!format!("{:?}", ran.outcome.new_messages).contains(SECRET));
-    assert_eq!(probe.closing.load(Ordering::SeqCst), 1);
     assert_paired(&ran);
 }
 
@@ -1113,4 +1298,646 @@ async fn the_tool_cancellation_is_fired_when_the_first_close_hook_runs() {
     )
     .await;
     assert_eq!(*probe.cancelled_when_first_hook_ran.lock().unwrap(), [true]);
+}
+
+impl Probe {
+    /// A probe whose `_mut` hook for `id` is where `abort` lands: it ends
+    /// `after` the abort, or never when `after` is `None`.
+    fn aborted_in_mut(abort: Abort, id: &'static str, after: Option<Duration>) -> Probe {
+        let mut probe = Probe::default();
+        if matches!(abort, Abort::Cancel) {
+            probe.cancel_in_mut.push(id);
+        }
+        match after {
+            Some(after) => probe.mut_delays.push((id, abort.at() + after)),
+            None => probe.hang_mut.push(id),
+        }
+        probe
+    }
+
+    /// The same for the observer of `id`.
+    fn aborted_in_observer(abort: Abort, id: &'static str, after: Option<Duration>) -> Probe {
+        let mut probe = Probe::default();
+        if matches!(abort, Abort::Cancel) {
+            probe.cancel_in_observer.push(id);
+        }
+        match after {
+            Some(after) => probe.observer_delays.push((id, abort.at() + after)),
+            None => probe.hang_observer.push(id),
+        }
+        probe
+    }
+
+    fn with_token(mut self, token: &CancellationToken) -> Arc<Probe> {
+        self.token = Some(token.clone());
+        Arc::new(self)
+    }
+}
+
+const HALF_SECOND: Duration = Duration::from_millis(500);
+
+/// The abort lands in a `_mut` hook that ends 500 ms into the close: that
+/// hook goes on from where it was (started once, ended once), the call
+/// comes out transformed, and the other hooks of the call and the calls
+/// after it run once, in order.
+async fn abort_inside_a_mut_hook_that_ends(abort: Abort) {
+    let (ran, probe) = run_probe(
+        abort,
+        Probe::aborted_in_mut(abort, "a", Some(HALF_SECOND)),
+        &[("a", "returns"), ("b", "returns"), ("c", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, HALF_SECOND);
+    assert_eq!(ran.ids(), ["a", "b", "c"]);
+    for id in ["a", "b", "c"] {
+        assert_eq!(text(&ran.content(id)), REDACTED, "{id}");
+    }
+    assert_eq!(probe.mut_started(), ["a", "b", "c"]);
+    assert_eq!(probe.mut_done(), ["a", "b", "c"]);
+    assert_eq!(probe.observed_ids(), ["a", "b", "c"]);
+    assert_eq!(
+        probe
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, content)| text(content).to_string())
+            .collect::<Vec<_>>(),
+        [REDACTED, REDACTED, REDACTED],
+        "observers see the transformed content"
+    );
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_mut_hook_that_ends_on_cancellation() {
+    abort_inside_a_mut_hook_that_ends(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_mut_hook_that_ends_on_timeout() {
+    abort_inside_a_mut_hook_that_ends(Abort::Timeout).await;
+}
+
+/// The same inside an observer: the call keeps what the `_mut` hooks made
+/// of it and the observer ends.
+async fn abort_inside_an_observer_that_ends(abort: Abort) {
+    let (ran, probe) = run_probe(
+        abort,
+        Probe::aborted_in_observer(abort, "a", Some(HALF_SECOND)),
+        &[("a", "returns"), ("b", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, HALF_SECOND);
+    assert_eq!(text(&ran.content("a")), REDACTED);
+    assert_eq!(text(&ran.content("b")), REDACTED);
+    assert_eq!(probe.mut_started(), ["a", "b"]);
+    assert_eq!(probe.observed_ids(), ["a", "b"]);
+    assert_eq!(probe.observer_done(), ["a", "b"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_an_observer_that_ends_on_cancellation() {
+    abort_inside_an_observer_that_ends(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_an_observer_that_ends_on_timeout() {
+    abort_inside_an_observer_that_ends(Abort::Timeout).await;
+}
+
+/// The abort lands in an observer that never ends: the deadline cuts it
+/// off 2 s after the abort, the call keeps its transformed content, and
+/// the calls after it, whose hooks the deadline stops from starting, are
+/// withheld.
+async fn abort_inside_an_observer_that_never_ends(abort: Abort) {
+    let (ran, probe) = run_probe(
+        abort,
+        Probe::aborted_in_observer(abort, "a", None),
+        &[("a", "returns"), ("b", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_eq!(text(&ran.content("a")), REDACTED);
+    assert_withheld(&ran.content("b"), &abort.reason());
+    assert_eq!(probe.mut_started(), ["a"]);
+    assert_eq!(probe.observed_ids(), ["a"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_an_observer_that_never_ends_on_cancellation() {
+    abort_inside_an_observer_that_never_ends(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_an_observer_that_never_ends_on_timeout() {
+    abort_inside_an_observer_that_never_ends(Abort::Timeout).await;
+}
+
+/// The abort lands in a `_mut` hook that never ends: the run closes 2 s
+/// after the abort, that call and the ones after it carry the fixed text,
+/// and the raw output is in no message and no chunk.
+async fn abort_inside_a_mut_hook_that_never_ends(abort: Abort) {
+    let (ran, probe) = run_probe(
+        abort,
+        Probe::aborted_in_mut(abort, "a", None),
+        &[("a", "returns"), ("b", "returns"), ("c", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    for id in ["a", "b", "c"] {
+        assert_withheld(&ran.content(id), &abort.reason());
+    }
+    assert_eq!(
+        probe.mut_started(),
+        ["a"],
+        "one hook hangs, not one per call"
+    );
+    assert!(probe.observed_ids().is_empty());
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert!(!format!("{:?}", ran.outcome.new_messages).contains(SECRET));
+    assert!(!format!("{:?}", ran.chat.messages()).contains(SECRET));
+    assert!(!format!("{:?}", probe.results()).contains(SECRET));
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_mut_hook_that_never_ends_on_cancellation() {
+    abort_inside_a_mut_hook_that_never_ends(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_mut_hook_that_never_ends_on_timeout() {
+    abort_inside_a_mut_hook_that_never_ends(Abort::Timeout).await;
+}
+
+/// With two middlewares the abort lands in the `_mut` hook of the first:
+/// when it ends, the second one still runs on that call and on the next.
+async fn abort_inside_the_first_of_two_middlewares(abort: Abort) {
+    let (ran, probes) = run_probes(
+        abort,
+        vec![
+            Probe::aborted_in_mut(abort, "a", Some(HALF_SECOND)),
+            Probe::default(),
+        ],
+        &[("a", "returns"), ("b", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, HALF_SECOND);
+    assert_eq!(text(&ran.content("a")), REDACTED);
+    assert_eq!(text(&ran.content("b")), REDACTED);
+    for probe in &probes {
+        assert_eq!(probe.mut_started(), ["a", "b"]);
+        assert_eq!(probe.mut_done(), ["a", "b"]);
+        assert_eq!(probe.observed_ids(), ["a", "b"]);
+        assert_eq!(probe.chunk_results(), ran.results());
+    }
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_first_of_two_middlewares_on_cancellation() {
+    abort_inside_the_first_of_two_middlewares(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_first_of_two_middlewares_on_timeout() {
+    abort_inside_the_first_of_two_middlewares(Abort::Timeout).await;
+}
+
+/// The first middleware's `_mut` hook never ends, so the second never
+/// runs on that call: everything is withheld, and each middleware still
+/// gets its one closing hook.
+async fn abort_inside_a_hanging_first_middleware(abort: Abort) {
+    let (ran, probes) = run_probes(
+        abort,
+        vec![Probe::aborted_in_mut(abort, "a", None), Probe::default()],
+        &[("a", "returns"), ("b", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_withheld(&ran.content("a"), &abort.reason());
+    assert_withheld(&ran.content("b"), &abort.reason());
+    assert_eq!(probes[0].mut_started(), ["a"]);
+    assert!(probes[1].mut_started().is_empty());
+    assert!(probes[1].observed_ids().is_empty());
+    assert_eq!(probes[1].chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_hanging_first_middleware_on_cancellation() {
+    abort_inside_a_hanging_first_middleware(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_a_hanging_first_middleware_on_timeout() {
+    abort_inside_a_hanging_first_middleware(Abort::Timeout).await;
+}
+
+/// The deadline is shared between the interrupted hook and the hooks of
+/// the calls after it: `a` ends 1.5 s into the close, `b` needs 1 s and is
+/// cut off at 2 s, and `c` never starts.
+async fn the_deadline_is_shared_with_the_interrupted_hook(abort: Abort) {
+    let mut probe = Probe::aborted_in_mut(abort, "a", Some(Duration::from_millis(1500)));
+    probe.mut_delays.push(("b", Duration::from_secs(1)));
+    let (ran, probe) = run_probe(
+        abort,
+        probe,
+        &[("a", "returns"), ("b", "returns"), ("c", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_eq!(text(&ran.content("a")), REDACTED);
+    assert_withheld(&ran.content("b"), &abort.reason());
+    assert_withheld(&ran.content("c"), &abort.reason());
+    assert_eq!(probe.mut_started(), ["a", "b"]);
+    assert_eq!(probe.mut_done(), ["a"]);
+    assert_eq!(probe.observed_ids(), ["a"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_deadline_is_shared_with_the_interrupted_hook_on_cancellation() {
+    the_deadline_is_shared_with_the_interrupted_hook(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_deadline_is_shared_with_the_interrupted_hook_on_timeout() {
+    the_deadline_is_shared_with_the_interrupted_hook(Abort::Timeout).await;
+}
+
+/// The abort lands in the hook of a call moved to the background: it keeps
+/// its provisional result and its `tool_backgrounded` chunk, which comes
+/// first. Whether its hook ends or hangs, it is not withheld (the text is
+/// the engine's); the call after it is, if the hook hangs.
+async fn abort_inside_the_hook_of_a_moved_call(abort: Abort, ends: bool) {
+    let control = RunControl::new();
+    let token = CancellationToken::new();
+    let moves = Arc::new(Moves::default());
+    let after = ends.then_some(HALF_SECOND);
+    let probe = Probe::aborted_in_mut(abort, "m", after).with_token(&token);
+    let driver = {
+        let (control, moves) = (control.clone(), moves.clone());
+        tokio::spawn(async move {
+            moves.started.notified().await;
+            assert!(control.background_tool("m"));
+        })
+    };
+    let ran = run_aborted(
+        abort,
+        abort.options(&token).control(control),
+        vec![moves, Arc::new(Returns::default())],
+        vec![probe.clone()],
+        &[("m", "moves"), ("a", "returns")],
+    )
+    .await;
+    driver.await.unwrap();
+    assert!(
+        text(&ran.content("m")).starts_with("Moved to the background while running (call id m)")
+    );
+    if ends {
+        assert_eq!(ran.closing_took, HALF_SECOND);
+        assert_eq!(text(&ran.content("a")), REDACTED);
+        assert_eq!(probe.mut_done(), ["m", "a"]);
+    } else {
+        assert_eq!(ran.closing_took, CLOSE);
+        assert_withheld(&ran.content("a"), &abort.reason());
+        assert_eq!(probe.mut_started(), ["m"]);
+    }
+    assert_eq!(
+        probe.events(),
+        ["backgrounded:m", "result:m", "result:a"],
+        "the call keeps its tool_backgrounded chunk, first"
+    );
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_hook_of_a_moved_call_on_cancellation() {
+    abort_inside_the_hook_of_a_moved_call(Abort::Cancel, true).await;
+    abort_inside_the_hook_of_a_moved_call(Abort::Cancel, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_hook_of_a_moved_call_on_timeout() {
+    abort_inside_the_hook_of_a_moved_call(Abort::Timeout, true).await;
+    abort_inside_the_hook_of_a_moved_call(Abort::Timeout, false).await;
+}
+
+/// The abort lands in the hook of the first of two calls `cancel_tool`
+/// stopped while their tool ran. Both chunks keep their `cancelled` mark;
+/// the call let go of keeps the engine's text and the `Await` one, which
+/// returned `"secret"`, is redacted, or withheld if the hook hangs.
+async fn abort_inside_the_hook_of_a_call_stopped_by_cancel_tool(abort: Abort, ends: bool) {
+    let control = RunControl::new();
+    let token = CancellationToken::new();
+    let after = ends.then_some(HALF_SECOND);
+    let probe = Probe::aborted_in_mut(abort, "p", after).with_token(&token);
+    let ran = run_aborted(
+        abort,
+        abort.options(&token).control(control.clone()),
+        vec![
+            Arc::new(Stops {
+                name: "stops",
+                control: control.clone(),
+                awaits: false,
+            }),
+            Arc::new(Stops {
+                name: "stops_await",
+                control: control.clone(),
+                awaits: true,
+            }),
+        ],
+        vec![probe.clone()],
+        &[("p", "stops"), ("q", "stops_await")],
+    )
+    .await;
+    let stopped = ran.content("p");
+    assert!(stopped.is_error);
+    assert_eq!(
+        text(&stopped),
+        "Tool cancelled by the caller while running; it may have partly completed"
+    );
+    if ends {
+        assert_eq!(ran.closing_took, HALF_SECOND);
+        assert_eq!(text(&ran.content("q")), REDACTED);
+        assert_eq!(probe.mut_done(), ["p", "q"]);
+    } else {
+        assert_eq!(ran.closing_took, CLOSE);
+        assert_withheld(&ran.content("q"), &abort.reason());
+        assert_eq!(probe.mut_started(), ["p"]);
+    }
+    assert_eq!(probe.marked(), ["p", "q"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_hook_of_a_call_stopped_by_cancel_tool_on_cancellation() {
+    abort_inside_the_hook_of_a_call_stopped_by_cancel_tool(Abort::Cancel, true).await;
+    abort_inside_the_hook_of_a_call_stopped_by_cancel_tool(Abort::Cancel, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_inside_the_hook_of_a_call_stopped_by_cancel_tool_on_timeout() {
+    abort_inside_the_hook_of_a_call_stopped_by_cancel_tool(Abort::Timeout, true).await;
+    abort_inside_the_hook_of_a_call_stopped_by_cancel_tool(Abort::Timeout, false).await;
+}
+
+/// The reason is the first one seen: cancellation inside a hook, and the
+/// run's timeout elapsing during the 2 s that follow, changes neither the
+/// finish reason nor the text of what is withheld.
+#[tokio::test(start_paused = true)]
+async fn a_timeout_during_the_close_does_not_change_a_cancellation() {
+    let token = CancellationToken::new();
+    let probe = Probe::aborted_in_mut(Abort::Cancel, "a", None).with_token(&token);
+    let ran = run_aborted(
+        Abort::Cancel,
+        RunOptions::new()
+            .cancellation(token.clone())
+            .timeout(Duration::from_secs(1)),
+        vec![Arc::new(Returns::default())],
+        vec![probe.clone()],
+        &[("a", "returns"), ("b", "returns")],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_withheld(&ran.content("a"), &Abort::Cancel.reason());
+    assert_withheld(&ran.content("b"), &Abort::Cancel.reason());
+}
+
+/// And the other way: the timeout aborts, the caller cancels during the
+/// close, and the reason stays the timeout.
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_during_the_close_does_not_change_a_timeout() {
+    let token = CancellationToken::new();
+    let probe = Probe::aborted_in_mut(Abort::Timeout, "a", None).with_token(&token);
+    let late = {
+        let token = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TIMEOUT + Duration::from_secs(1)).await;
+            token.cancel();
+        })
+    };
+    let ran = run_aborted(
+        Abort::Timeout,
+        RunOptions::new()
+            .timeout(TIMEOUT)
+            .cancellation(token.clone()),
+        vec![Arc::new(Returns::default())],
+        vec![probe.clone()],
+        &[("a", "returns"), ("b", "returns")],
+    )
+    .await;
+    late.await.unwrap();
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_withheld(&ran.content("a"), &Abort::Timeout.reason());
+    assert_withheld(&ran.content("b"), &Abort::Timeout.reason());
+}
+
+/// Two middlewares, the abort during a tool (not inside a hook): each call
+/// goes through every `_mut` hook and then every observer before the next
+/// call starts.
+async fn two_middlewares_run_all_the_mut_hooks_then_all_the_observers(abort: Abort) {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let first = Probe {
+        name: "one",
+        order: Some(order.clone()),
+        ..Probe::default()
+    };
+    let second = Probe {
+        name: "two",
+        order: Some(order.clone()),
+        ..Probe::default()
+    };
+    let (ran, _) = run_probes(
+        abort,
+        vec![first, second],
+        &[("a", "returns"), ("b", "returns"), ("z", "stall")],
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            "mut:one:a",
+            "mut:two:a",
+            "observer:one:a",
+            "observer:two:a",
+            "mut:one:b",
+            "mut:two:b",
+            "observer:one:b",
+            "observer:two:b",
+        ]
+    );
+    assert_eq!(text(&ran.content("a")), REDACTED);
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_middlewares_run_all_the_mut_hooks_then_all_the_observers_on_cancellation() {
+    two_middlewares_run_all_the_mut_hooks_then_all_the_observers(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_middlewares_run_all_the_mut_hooks_then_all_the_observers_on_timeout() {
+    two_middlewares_run_all_the_mut_hooks_then_all_the_observers(Abort::Timeout).await;
+}
+
+/// Two middlewares, the abort during a tool, and the `_mut` hook of the
+/// second hangs. The output of a tool is withheld; the engine's text of a
+/// skipped call keeps what the first middleware made of it.
+async fn a_hanging_second_middleware_withholds_the_tool_output(
+    abort: Abort,
+    hang_on: &'static str,
+) {
+    let first = Probe {
+        skip: vec!["s"],
+        suffix: " [one]",
+        ..Probe::default()
+    };
+    let second = Probe {
+        hang_mut: vec![hang_on],
+        ..Probe::default()
+    };
+    let (ran, probes) = run_probes(
+        abort,
+        vec![first, second],
+        &[("s", "returns"), ("a", "returns"), ("z", "stall")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_eq!(text(&ran.content("s")), "Tool skipped: nope [one]");
+    assert_withheld(&ran.content("a"), &abort.reason());
+    assert_aborted_while_running(&ran.content("z"), &abort.reason());
+    assert_eq!(
+        probes[0].mut_started(),
+        if hang_on == "s" {
+            vec!["s"]
+        } else {
+            vec!["s", "a"]
+        }
+    );
+    assert_eq!(
+        probes[1].mut_started(),
+        if hang_on == "s" {
+            vec!["s"]
+        } else {
+            vec!["s", "a"]
+        }
+    );
+    assert!(!format!("{:?}", ran.outcome.new_messages).contains(SECRET));
+    assert_eq!(probes[1].chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hanging_second_middleware_withholds_the_tool_output_on_cancellation() {
+    a_hanging_second_middleware_withholds_the_tool_output(Abort::Cancel, "a").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hanging_second_middleware_withholds_the_tool_output_on_timeout() {
+    a_hanging_second_middleware_withholds_the_tool_output(Abort::Timeout, "a").await;
+}
+
+/// The hang is on the skipped call itself: its engine text stays as the
+/// first middleware left it, and the call after it never gets a hook.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_second_middleware_keeps_what_the_first_did_to_a_skipped_call() {
+    a_hanging_second_middleware_withholds_the_tool_output(Abort::Cancel, "s").await;
+    a_hanging_second_middleware_withholds_the_tool_output(Abort::Timeout, "s").await;
+}
+
+/// The run's cancellation waited for an `Await` call whose `_mut` hook
+/// hangs: the fixed text, and its chunk keeps the `cancelled` mark.
+#[tokio::test(start_paused = true)]
+async fn an_await_call_whose_hook_hangs_is_withheld_and_marked_cancelled() {
+    let token = CancellationToken::new();
+    let probe = Probe {
+        hang_mut: vec!["w"],
+        ..Probe::default()
+    }
+    .with_token(&token);
+    let ran = run_aborted(
+        Abort::Cancel,
+        RunOptions::new().cancellation(token.clone()),
+        vec![
+            Arc::new(Awaits {
+                cancel: token.clone(),
+            }),
+            Arc::new(Returns::default()),
+        ],
+        vec![probe.clone()],
+        &[("b", "returns"), ("w", "awaits")],
+    )
+    .await;
+    assert_eq!(ran.closing_took, CLOSE);
+    assert_eq!(text(&ran.content("b")), REDACTED);
+    assert_withheld(&ran.content("w"), &Abort::Cancel.reason());
+    assert_eq!(probe.marked(), ["w"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert!(!format!("{:?}", ran.outcome.new_messages).contains(SECRET));
+    assert_paired(&ran);
+}
+
+/// The abort lands in the `before` hook of a later call of the batch, with
+/// a skipped call before it: the skipped one goes through its hooks once,
+/// and the others are answered as not run, with no hook.
+async fn abort_in_the_before_hook_of_a_later_call(abort: Abort) {
+    let mut probe = Probe {
+        skip: vec!["s"],
+        ..Probe::default()
+    };
+    match abort {
+        Abort::Cancel => probe.hang_before_cancelling.push("c"),
+        Abort::Timeout => probe.hang_before.push("c"),
+    }
+    let (ran, probe) = run_probe(
+        abort,
+        probe,
+        &[("s", "returns"), ("c", "returns"), ("d", "returns")],
+        vec![],
+    )
+    .await;
+    assert_eq!(ran.closing_took, Duration::ZERO);
+    assert_eq!(text(&ran.content("s")), "Tool skipped: nope");
+    for id in ["c", "d"] {
+        let content = ran.content(id);
+        assert!(content.is_error);
+        assert_eq!(
+            text(&content),
+            format!("Tool not run: the run was aborted ({})", abort.reason())
+        );
+    }
+    assert_eq!(probe.mut_started(), ["s"]);
+    assert_eq!(probe.observed_ids(), ["s"]);
+    assert_eq!(probe.chunk_results(), ran.results());
+    assert_paired(&ran);
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_in_the_before_hook_of_a_later_call_on_cancellation() {
+    abort_in_the_before_hook_of_a_later_call(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn abort_in_the_before_hook_of_a_later_call_on_timeout() {
+    abort_in_the_before_hook_of_a_later_call(Abort::Timeout).await;
 }
