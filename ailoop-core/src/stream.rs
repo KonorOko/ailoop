@@ -207,14 +207,17 @@ pub enum StreamChunk {
     /// and for every call a run aborted while it ran (`"the run was
     /// aborted (<reason>) while it ran; it may have partly completed"`),
     /// so each call of a step gets exactly one `ToolResult`. A call
-    /// that had already returned when the run aborted keeps its result,
-    /// without the `after` hooks it had not reached (see
-    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]); so does a
-    /// running call with `CancelPolicy::Await` that a run cancelled
-    /// through [`crate::RunConfig::cancellation`] waited for, with what
-    /// it returned. A call stopped by [`crate::RunControl::cancel_tool`],
-    /// and such an awaited call, gets its `ToolResult` with `cancelled`
-    /// set.
+    /// that already had a result when the run aborted keeps it, and so
+    /// does a running call with `CancelPolicy::Await` that a run
+    /// cancelled through [`crate::RunConfig::cancellation`] waited for,
+    /// with what it returned. Those results go through their `after`
+    /// hooks first, under a 2 second deadline for the whole step; output
+    /// the hooks did not finish transforming by then is replaced by an
+    /// error reply (`"Tool result withheld: the run was aborted
+    /// (<reason>) before its output was processed"`). See
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`]. A call stopped
+    /// by [`crate::RunControl::cancel_tool`], and such an awaited call,
+    /// gets its `ToolResult` with `cancelled` set.
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.
@@ -231,9 +234,9 @@ pub enum StreamChunk {
         /// `CancelPolicy::Await`, by the run's cancellation
         /// ([`crate::RunConfig::cancellation`]) while it ran. With
         /// `CancelPolicy::Await`, `content` is what the tool returned
-        /// after its cancellation; otherwise it is the engine's
-        /// cancellation error. Unset for the other calls of an aborted
-        /// run.
+        /// after its cancellation (or the `Tool result withheld` error
+        /// above); otherwise it is the engine's cancellation error.
+        /// Unset for the other calls of an aborted run.
         cancelled: bool,
     },
     /// Engine has finished the run. Emitted exactly once per run,
@@ -256,8 +259,9 @@ pub enum StreamChunk {
         usage: Usage,
         /// All messages this run added to history. Every `tool_use` in
         /// it has its `tool_result`, aborts included: calls that
-        /// completed keep their result, and calls the abort stopped
-        /// get an error result, so the history can be sent again.
+        /// completed keep their result (see [`Self::ToolResult`]), and
+        /// calls the abort stopped get an error result, so the history
+        /// can be sent again.
         new_messages: Vec<Message>,
     },
     /// History compaction ran on behalf of this run. Carries message
