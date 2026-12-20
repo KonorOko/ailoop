@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 fn definition(name: &str) -> ToolDefinition {
     ToolDefinition::new(
@@ -790,9 +791,9 @@ impl Route {
 }
 
 /// `CancelPolicy::Await` tool named `name` (`"saves"` by default):
-/// cancels `cancel` as it starts when set, waits for its token unless
-/// `ignores_token`, then still works for `tail` before answering
-/// `"saved"`. May run alongside other calls; on `Route::Task` it is
+/// signals `started` and cancels `cancel` as it starts when set, waits
+/// for its token unless `ignores_token`, then still works for `tail`
+/// before answering `"saved"` (or panicking, with `panics`). May run alongside other calls; on `Route::Task` it is
 /// backgroundable.
 struct Saves {
     name: &'static str,
@@ -800,6 +801,8 @@ struct Saves {
     cancel: Option<CancellationToken>,
     ignores_token: bool,
     tail: Duration,
+    panics: bool,
+    started: Notify,
     calls: AtomicUsize,
     finished: AtomicBool,
 }
@@ -812,6 +815,8 @@ impl Saves {
             cancel: None,
             ignores_token: false,
             tail,
+            panics: false,
+            started: Notify::new(),
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
         }
@@ -841,6 +846,7 @@ impl ToolDyn for Saves {
     }
     async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
         if let Some(token) = &self.cancel {
             token.cancel();
         }
@@ -848,6 +854,9 @@ impl ToolDyn for Saves {
             ctx.cancellation().cancelled().await;
         }
         tokio::time::sleep(self.tail).await;
+        if self.panics {
+            panic!("saves panicked");
+        }
         self.finished.store(true, Ordering::SeqCst);
         ToolResultContent::text("saved")
     }
@@ -1348,4 +1357,94 @@ async fn resumed_await_call_is_waited_for_when_the_run_is_cancelled() {
         assert_eq!(chunks.closing_hooks(), 2, "{route:?}");
         check_pairing(chat.messages()).unwrap();
     }
+}
+
+/// Resuming a suspension: `cancel_tool` on an approved `Await` call
+/// stops only that call. The tool keeps working after its token fires,
+/// and what it returned is recorded, marked cancelled. The run goes on
+/// to its next turn, the `after` hook runs once, and the resumed run
+/// closes once.
+#[tokio::test]
+async fn resumed_await_call_stopped_by_cancel_tool_records_what_it_returned() {
+    for route in [Route::Inline, Route::Task] {
+        let control = RunControl::new();
+        let chunks = Arc::new(ToolResultChunks::default());
+        let saves = Arc::new(Saves::new(route, Duration::from_millis(30)));
+        let model = ScriptedModel::new([calls(&[("toolu_d", "saves")]), end_turn()]);
+        let mut chat = Conversation::builder(model)
+            .tool_dyn(saves.clone())
+            .middleware(Arc::new(DefersD))
+            .middleware(chunks.clone())
+            .build()
+            .expect("build");
+
+        let first = chat
+            .run_with_options("hi", RunOptions::new().control(control.clone()))
+            .await
+            .expect("suspends");
+        assert_eq!(first.finish_reason, FinishReason::Suspended, "{route:?}");
+
+        let canceller = {
+            let (control, saves) = (control.clone(), saves.clone());
+            tokio::spawn(async move {
+                saves.started.notified().await;
+                assert!(control.cancel_tool("toolu_d"));
+            })
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            chat.resume_with_options(
+                [("toolu_d".into(), ResumeDecision::Approve)],
+                RunOptions::new().control(control.clone()),
+            ),
+        )
+        .await
+        .expect("the run ends once the awaited call returns")
+        .expect("the run ends normally");
+        tokio::time::timeout(Duration::from_secs(10), canceller)
+            .await
+            .expect("the canceller ends")
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason, FinishReason::EndTurn, "{route:?}");
+        assert!(saves.finished(), "{route:?}");
+        let results = tool_results(chat.messages());
+        assert_eq!(results.len(), 1, "{route:?}");
+        assert!(!results[0].1.is_error, "{route:?}");
+        assert_eq!(text(&results[0].1), "saved", "{route:?}");
+        assert_eq!(chunks.results(), results, "{route:?}");
+        assert_eq!(chunks.marked(), ["toolu_d"], "{route:?}");
+        assert_eq!(chunks.after_hooks(), 1, "{route:?}");
+        assert_eq!(chunks.closing_hooks(), 2, "{route:?}");
+        check_pairing(chat.messages()).unwrap();
+    }
+}
+
+/// An `Await` tool that panics while the run's cancellation waits for
+/// it takes the run down, as any tool's panic does.
+async fn run_cancel_wait_ends_in_a_panic(route: Route) {
+    let token = CancellationToken::new();
+    let mut saves = Saves::new(route, Duration::from_millis(20));
+    saves.cancel = Some(token.clone());
+    saves.panics = true;
+    let model = ScriptedModel::new([calls(&[("toolu_a", "saves")]), end_turn()]);
+    let mut chat = Conversation::builder(model)
+        .tool_dyn(Arc::new(saves))
+        .build()
+        .expect("build");
+    let run = chat.run_with_options("hi", route.options().cancellation(token));
+    let ended = tokio::time::timeout(Duration::from_secs(10), run).await;
+    panic!("the tool's panic should have taken the run down, got {ended:?}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "saves panicked")]
+async fn awaited_panic_while_the_run_cancel_waits_reaches_the_run_inline() {
+    run_cancel_wait_ends_in_a_panic(Route::Inline).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "saves panicked")]
+async fn awaited_panic_while_the_run_cancel_waits_reaches_the_run_in_its_own_task() {
+    run_cancel_wait_ends_in_a_panic(Route::Task).await;
 }
