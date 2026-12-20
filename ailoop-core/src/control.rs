@@ -321,7 +321,12 @@ impl RunControl {
     /// [`crate::ChatMiddleware::on_after_tool_call_mut`].
     ///
     /// In every case the call's [`crate::StreamChunk::ToolResult`] has
-    /// `cancelled` set.
+    /// `cancelled` set, with one exception: if the run is cancelled
+    /// before the call's batch ends, a call this stopped that had
+    /// returned nothing yet gets the abort's text instead, with no
+    /// `after` hooks and `cancelled` unset. A `CancelPolicy::Await` call
+    /// is not an exception: it keeps what it returned, with its hooks
+    /// and the mark.
     pub fn cancel_tool(&self, call_id: &str) -> bool {
         match self.calls().get(call_id) {
             Some(token) => {

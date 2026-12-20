@@ -442,7 +442,11 @@ where
     /// - every call of the step that got its result (it ran, was
     ///   denied, or went through its gates and ran) is
     ///   [`CallState::Answered`] with that result, as it came out of its
-    ///   `after` hooks;
+    ///   `after` hooks. Its [`StreamChunk::ToolResult`] may not have
+    ///   come out if the stream was dropped before delivering it (in a
+    ///   run that aborts, the step's chunks come out when its closing
+    ///   ends), and the next resume does not emit it: read the result
+    ///   from the suspension;
     /// - a call that was running when the run ended is `Answered` with an
     ///   error result saying it was interrupted and may have partly
     ///   completed;

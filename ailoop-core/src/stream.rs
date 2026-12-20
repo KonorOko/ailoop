@@ -217,7 +217,9 @@ pub enum StreamChunk {
     /// (<reason>) before its output was processed"`). See
     /// [`crate::ChatMiddleware::on_after_tool_call_mut`]. A call stopped
     /// by [`crate::RunControl::cancel_tool`], and such an awaited call,
-    /// gets its `ToolResult` with `cancelled` set.
+    /// gets its `ToolResult` with `cancelled` set. A stream dropped
+    /// before the chunk is delivered never yields it, and a later resume
+    /// does not emit it for a call it finds answered.
     #[non_exhaustive]
     ToolResult {
         /// Run that owns the tool call.

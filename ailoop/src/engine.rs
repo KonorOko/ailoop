@@ -1744,8 +1744,8 @@ fn run_engine<'a, M: CompletionModel>(
                             slots.push(Slot::Answered { id: call.call_id, content, emit: true, cancelled });
                             continue;
                         }
-                        // Answered in the suspended run, which already
-                        // emitted its result.
+                        // Answered in the suspended run: its chunk was
+                        // emitted there or never is, so not again.
                         PendingCall::Answered { id, content } => {
                             slots.push(Slot::Answered { id, content, emit: false, cancelled: false });
                             continue;
