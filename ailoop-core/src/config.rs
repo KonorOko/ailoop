@@ -83,6 +83,11 @@ pub struct RunConfig {
     /// race against this deadline because they run under the engine's
     /// `select!`, so retry attempts are interruptible without the
     /// decorator knowing about cancellation.
+    ///
+    /// When it elapses mid-step, the run can take up to 2 seconds longer
+    /// to close, while the results the step keeps go through their
+    /// `after` hooks; see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`].
     pub timeout: Option<Duration>,
     /// External cancellation handle. Calling `cancel()` from another
     /// task aborts the in-flight run at the next await boundary, with
@@ -94,6 +99,10 @@ pub struct RunConfig {
     /// still running are dropped and the run ends on the timeout. Pass
     /// `parent.child_token()` if you want to cancel this run without
     /// affecting siblings sharing the parent.
+    ///
+    /// As with [`Self::timeout`], a run cancelled mid-step can take up
+    /// to 2 seconds longer to close (on top of that wait), while the
+    /// results the step keeps go through their `after` hooks.
     pub cancellation: Option<CancellationToken>,
     /// Handle for controlling the run from outside while it is in
     /// flight: messages queued on it are delivered between turns. See

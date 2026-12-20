@@ -313,8 +313,12 @@ impl RunControl {
     ///   The `after` hooks fire with that result. While the engine
     ///   waits, [`Self::background_tool`] returns `false` for the call.
     ///   The run's timeout still drops it; if the run is cancelled
-    ///   meanwhile, the engine keeps waiting and records what the tool
-    ///   returned without the `after` hooks.
+    ///   meanwhile, the engine keeps waiting and the `after` hooks still
+    ///   fire with what the tool returned.
+    ///
+    /// If the run aborts, the `after` hooks above share the 2 second
+    /// deadline of an aborted step; see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`].
     ///
     /// In every case the call's [`crate::StreamChunk::ToolResult`] has
     /// `cancelled` set.

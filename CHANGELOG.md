@@ -35,16 +35,17 @@ and this project adheres to
 
 - A step aborted by cancelling the run or by its timeout no longer
   throws away the results of its tool calls. A call that had already
-  returned keeps its real result, also when it finished in the same
+  returned keeps its result, also when it finished in the same
   concurrent batch or when the abort lands in another call's
-  `on_after_tool_call*` hooks. The call that was running gets `the run
-  was aborted ({reason}) while it ran; it may have partly completed`
-  instead of `Tool not run: the run was aborted ({reason})`, which now
-  only goes to calls that never started (a call waiting for its turn,
-  since tools that are not `concurrency_safe` run one at a time). The
-  call whose `after` hooks the abort lands in now gets its
-  `StreamChunk::ToolResult` too, so each call of a step gets exactly
-  one.
+  `on_after_tool_call*` hooks; the kept results go through those hooks
+  first, with a deadline (see "Changed" below). The call that was
+  running gets `the run was aborted ({reason}) while it ran; it may have
+  partly completed` instead of `Tool not run: the run was aborted
+  ({reason})`, which now only goes to calls that never started (a call
+  waiting for its turn, since tools that are not `concurrency_safe` run
+  one at a time). The call whose `after` hooks the abort lands in now
+  gets its `StreamChunk::ToolResult` too, so each call of a step gets
+  exactly one.
 - Cancelling the run is no longer taken for `RunControl::cancel_tool`
   when it lands at the end of a call's `before` hooks: the call gets the
   abort text and its `ToolResult` has `cancelled = false`.
@@ -242,11 +243,24 @@ and this project adheres to
 - A run cancelled (or timed out) during a step that would suspend now
   ends as aborted instead of suspended: the step's deferred and pending
   calls get the abort's `not run` text.
-- The results an aborted step keeps for calls that had already returned
-  do not go through the `on_after_tool_call_mut` or `on_after_tool_call`
-  hooks those calls had not reached: a middleware that redacts tool
-  output does not see them, and they reach the history and the
-  `ToolResult` chunk as the tool returned them.
+- The results an aborted step keeps go through their
+  `on_after_tool_call_mut` and `on_after_tool_call` hooks, once each and
+  in the model's order, before they reach the history and the
+  `ToolResult` chunk, so a middleware that redacts tool output
+  (`Sanitize`) covers them. This holds for every abort (cancellation,
+  timeout, `Terminate`, `max_iterations`) and every call that already has
+  a result: returned, awaited (`CancelPolicy::Await`), skipped by a
+  `before` hook, denied or answered on resume, stopped by `cancel_tool`
+  once its turn had come, or moved to the background (its provisional
+  result). The calls the abort itself answers fire no `after` hooks. A
+  hook the abort lands in carries on from where it was. The hooks have
+  one deadline of 2 seconds for the whole step, not configurable, so an
+  aborted run can take that much longer to close. When it passes, the
+  hook in progress is dropped and no other starts: output of a tool, or
+  of a `ResumeDecision::Answer`, that had not been through every
+  `on_after_tool_call_mut` is replaced by the `is_error` result `Tool
+  result withheld: the run was aborted ({reason}) before its output was
+  processed`, and texts the engine wrote are kept.
 
 ### Migration
 
