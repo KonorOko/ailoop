@@ -102,7 +102,9 @@ pub struct RunConfig {
     ///
     /// As with [`Self::timeout`], a run cancelled mid-step can take up
     /// to 2 seconds longer to close (on top of that wait), while the
-    /// results the step keeps go through their `after` hooks.
+    /// results the step keeps go through their `after` hooks. That
+    /// deadline needs the Tokio runtime's timers (`enable_time`), also
+    /// without a `timeout`.
     pub cancellation: Option<CancellationToken>,
     /// Handle for controlling the run from outside while it is in
     /// flight: messages queued on it are delivered between turns. See

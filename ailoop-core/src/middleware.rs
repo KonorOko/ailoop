@@ -369,7 +369,8 @@ pub trait ChatMiddleware: Send + Sync {
     /// An aborted run can therefore take up to 2 seconds longer to
     /// close. The deadline covers only these hooks: the chunk hooks, the
     /// closing hooks and the `after` hooks of a step that is not aborted
-    /// have none.
+    /// have none. The time the chunk hooks of the step's results take
+    /// still counts against it.
     ///
     /// # Calls moved to the background
     ///

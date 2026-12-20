@@ -255,8 +255,9 @@ and this project adheres to
   result). The calls the abort itself answers fire no `after` hooks. A
   hook the abort lands in carries on from where it was. The hooks have
   one deadline of 2 seconds for the whole step, not configurable, so an
-  aborted run can take that much longer to close. When it passes, the
-  hook in progress is dropped and no other starts: output of a tool, or
+  aborted run can take that much longer to close, and aborting needs the
+  Tokio runtime's timers (`enable_time`). When it passes, the hook in
+  progress is dropped and no other starts: output of a tool, or
   of a `ResumeDecision::Answer`, that had not been through every
   `on_after_tool_call_mut` is replaced by the `is_error` result `Tool
   result withheld: the run was aborted ({reason}) before its output was
