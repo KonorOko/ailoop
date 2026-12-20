@@ -605,8 +605,11 @@ impl ChatMiddleware for StallsAfterFirstCall {
 }
 
 /// Two calls that run together and both return; the run aborts during
-/// the `after` hooks of the first. Both keep their real result, and
-/// each gets one `ToolResult` chunk carrying it, in the calls' order.
+/// the `after` hooks of the first, which never end. The hook is let go
+/// of 2 s later: the first call keeps its content (an observer hung, so
+/// every `_mut` hook had run), the second, whose hooks the deadline
+/// stops from starting, carries the fixed text instead of its output.
+/// Each gets one `ToolResult` chunk carrying it, in the calls' order.
 async fn abort_during_after_hooks(
     options: RunOptions,
     cancel: Option<CancellationToken>,
@@ -629,17 +632,21 @@ async fn abort_during_after_hooks(
     let results = tool_results(&outcome.new_messages);
     let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["toolu_a", "toolu_b"]);
-    for (_, content) in &results {
-        assert!(!content.is_error);
-        assert_eq!(text(content), "done");
-    }
+    assert!(!results[0].1.is_error);
+    assert_eq!(text(&results[0].1), "done");
+    assert!(results[1].1.is_error);
+    assert!(
+        text(&results[1].1).starts_with("Tool result withheld: the run was aborted ("),
+        "{:?}",
+        results[1].1
+    );
     assert_eq!(chunks.results(), results);
     assert_eq!(chunks.closing_hooks(), 1);
     check_pairing(chat.messages()).unwrap();
     outcome.finish_reason
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timeout_during_after_hooks_keeps_the_results_of_the_batch() {
     let reason =
         abort_during_after_hooks(RunOptions::new().timeout(Duration::from_millis(50)), None).await;
@@ -649,7 +656,7 @@ async fn timeout_during_after_hooks_keeps_the_results_of_the_batch() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancellation_during_after_hooks_keeps_the_results_of_the_batch() {
     let token = CancellationToken::new();
     let reason =
