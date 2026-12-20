@@ -2838,3 +2838,108 @@ async fn dropped_resume_does_not_keep_an_answer_whose_hook_never_ended_on_timeou
     dropped_with_an_answer_already_processed(Abort::Timeout, false).await;
     dropped_with_an_answer_already_processed(Abort::Timeout, true).await;
 }
+
+/// An `on_chunk` that takes longer than the deadline, on the chunk of
+/// the first of two calls that returned in an aborted batch: the time
+/// counts against the deadline, so the first keeps its transformed
+/// result and the second is withheld.
+#[tokio::test(start_paused = true)]
+async fn chunk_hooks_count_against_the_deadline() {
+    let token = CancellationToken::new();
+    let probe = Arc::new(Probe::default());
+    let ran = run_aborted(
+        Abort::Cancel,
+        Abort::Cancel.options(&token),
+        vec![Arc::new(Returns::default()), Abort::Cancel.stall(&token)],
+        vec![
+            probe.clone(),
+            Arc::new(SleepAfter {
+                call: "r1",
+                by: Duration::from_secs(3),
+            }),
+        ],
+        &[("r1", "returns"), ("r2", "returns"), ("z", "stall")],
+    )
+    .await;
+    assert_eq!(ran.closing_took, Duration::from_secs(3));
+    assert_eq!(text(&ran.content("r1")), REDACTED);
+    assert_withheld(&ran.content("r2"), &Abort::Cancel.reason());
+    assert_eq!(probe.mut_started(), ["r1"], "the hooks of r2 never started");
+}
+
+/// Ends the first resumed run in `on_run_started`, and lets the next
+/// ones go on.
+#[derive(Default)]
+struct StopFirstResume {
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ChatMiddleware for StopFirstResume {
+    async fn on_run_started(&self, run: &RunStartInfo<'_>) -> HookAction {
+        if run.config.resumed_from.is_some() && !self.stopped.swap(true, Ordering::SeqCst) {
+            return HookAction::Terminate {
+                reason: "stop".into(),
+            };
+        }
+        HookAction::Continue
+    }
+}
+
+/// A resumed run ends before its step, with two answers decided on
+/// resume; the hook of the second hangs and the stream is let go of
+/// during the deadline. The suspension keeps the first answer as the
+/// hooks left it and the second still deferred, and resuming again with
+/// only the second decided makes the model read the first transformed.
+#[tokio::test(start_paused = true)]
+async fn answers_before_the_step_are_kept_when_the_stream_is_let_go() {
+    let probe = Arc::new(Probe {
+        defer: vec!["d1", "d2"],
+        hang_mut_once: Mutex::new(vec!["d2"]),
+        ..Probe::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let (mut chat, _) = resumable(
+        vec![Arc::new(Returns::default())],
+        vec![
+            Arc::new(StopFirstResume::default()),
+            probe.clone(),
+            requests.clone(),
+        ],
+        vec![
+            calls(&[("d1", "returns"), ("d2", "returns")]),
+            text_turn("done"),
+        ],
+        2,
+    );
+    suspend(&mut chat).await;
+
+    let stream = chat
+        .resume_stream(
+            decided(vec![
+                ("d1", ResumeDecision::answer(SECRET)),
+                ("d2", ResumeDecision::answer(SECRET)),
+            ]),
+            RunOptions::new(),
+        )
+        .await
+        .expect("starts");
+    let_go_after(stream, Duration::from_secs(1)).await;
+
+    assert_eq!(
+        call_states(&chat),
+        [
+            ("d1".to_string(), answered(REDACTED)),
+            ("d2".to_string(), "deferred".to_string()),
+        ]
+    );
+    assert!(!format!("{:?}", chat.suspension()).contains(SECRET));
+
+    let read = resume_and_read(
+        &mut chat,
+        &requests,
+        vec![("d2", ResumeDecision::answer(SECRET))],
+    )
+    .await;
+    assert_eq!(texts(&read), [("d1", REDACTED), ("d2", REDACTED)]);
+}

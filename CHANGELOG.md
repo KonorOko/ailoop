@@ -261,7 +261,10 @@ and this project adheres to
   of a `ResumeDecision::Answer`, that had not been through every
   `on_after_tool_call_mut` is replaced by the `is_error` result `Tool
   result withheld: the run was aborted ({reason}) before its output was
-  processed`, and texts the engine wrote are kept.
+  processed`, and texts the engine wrote are kept. One exception: if the
+  run is cancelled before the batch ends, a call `cancel_tool` stopped
+  that had returned nothing gets the abort's text, with no hooks and
+  `cancelled` unset (a `CancelPolicy::Await` call keeps its result).
 
 ### Migration
 

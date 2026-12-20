@@ -335,7 +335,12 @@ pub trait ChatMiddleware: Send + Sync {
     ///   [`crate::ResumeDecision::Answer`] counts even if its turn never
     ///   came or the run aborted before the step;
     /// - a call stopped by [`crate::RunControl::cancel_tool`] once its
-    ///   turn had come;
+    ///   turn had come. The exception: if the run is cancelled before
+    ///   its batch ends, a `Race` call that `cancel_tool` stopped and
+    ///   that returned nothing yet gets the abort's text, with no
+    ///   `after` hooks and `cancelled` unset. A `CancelPolicy::Await`
+    ///   call is not an exception: it keeps what it returned, with its
+    ///   hooks and the mark;
     /// - a call moved to the background, with its provisional result.
     ///
     /// The calls the abort itself answers (`"Tool not run: the run was
