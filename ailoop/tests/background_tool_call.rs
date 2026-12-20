@@ -1699,7 +1699,7 @@ async fn await_tool_on_the_task_path_records_what_it_returned_after_cancel_tool(
 
 /// A run cancelled while the engine waits for an `Await` call on the
 /// task path that `cancel_tool` stopped: the engine keeps waiting, the
-/// call keeps what the tool returned, marked cancelled, without the
+/// call keeps what the tool returned, marked cancelled and through its
 /// `after` hooks, and nothing reaches the callback.
 #[tokio::test(start_paused = true)]
 async fn run_cancel_while_awaiting_on_the_task_path_keeps_waiting() {
@@ -1733,7 +1733,10 @@ async fn run_cancel_while_awaiting_on_the_task_path_keeps_waiting() {
     assert_eq!(result_of(&chunks, "t1").as_text(), Some("saver saved"));
     assert!(cancelled_of(&chunks, "t1"));
     assert_eq!(user_texts(&new_messages), ["result t1: saver saved"]);
-    assert!(after.0.lock().unwrap().is_empty());
+    let seen = after.0.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "t1");
+    assert_eq!(seen[0].1.as_text(), Some("saver saved"));
     assert_eq!(closes.0.load(Ordering::SeqCst), 1);
     tokio::time::sleep(Duration::from_secs(120)).await;
     assert!(results.try_recv().is_err());

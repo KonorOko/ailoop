@@ -77,6 +77,7 @@ impl ToolDyn for Hang {
 struct ToolResultChunks {
     results: Mutex<Vec<(String, ToolResultContent)>>,
     marked: Mutex<Vec<String>>,
+    after_ids: Mutex<Vec<String>>,
     after_hooks: AtomicUsize,
     closing_hooks: AtomicUsize,
 }
@@ -97,6 +98,10 @@ impl ToolResultChunks {
 
     fn marked(&self) -> Vec<String> {
         self.marked.lock().unwrap().clone()
+    }
+
+    fn after_ids(&self) -> Vec<String> {
+        self.after_ids.lock().unwrap().clone()
     }
 
     fn after_hooks(&self) -> usize {
@@ -128,7 +133,8 @@ impl ChatMiddleware for ToolResultChunks {
         }
     }
 
-    async fn on_after_tool_call(&self, _: &ToolCallInfo, _: &Value, _: &ToolResultContent) {
+    async fn on_after_tool_call(&self, call: &ToolCallInfo, _: &Value, _: &ToolResultContent) {
+        self.after_ids.lock().unwrap().push(call.call_id.clone());
         self.after_hooks.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -920,7 +926,8 @@ impl ToolDyn for Counted {
 /// its result, marked cancelled; `toolu_r` is let go of as stopped
 /// while it ran, `toolu_w` is never invoked and answered as not run,
 /// `toolu_q` keeps its result. Results and chunks follow the calls'
-/// order, no `after` hook runs, and one closing hook fires.
+/// order, the `after` hooks run once for `toolu_q` and `toolu_a` and for
+/// none of the others, and one closing hook fires.
 async fn run_cancel_waits_for_the_await_call_of_a_batch(route: Route) {
     let token = CancellationToken::new();
     let chunks = Arc::new(ToolResultChunks::default());
@@ -976,7 +983,7 @@ async fn run_cancel_waits_for_the_await_call_of_a_batch(route: Route) {
     assert_not_run(&results[3].1, "cancelled by caller");
     assert_eq!(chunks.results(), results);
     assert_eq!(chunks.marked(), ["toolu_a"]);
-    assert_eq!(chunks.after_hooks(), 0);
+    assert_eq!(chunks.after_ids(), ["toolu_q", "toolu_a"]);
     assert_eq!(chunks.closing_hooks(), 1);
     check_pairing(chat.messages()).unwrap();
 }
@@ -1193,8 +1200,8 @@ async fn run_cancel_as_a_step_suspends_aborts_it() {
 
 /// The timeout passing while the run's cancellation waits for two
 /// `Await` calls: the one that returned by then keeps what it returned,
-/// marked cancelled; the one still running is let go of as stopped
-/// while it ran.
+/// marked cancelled, after its `after` hooks; the one still running is
+/// let go of as stopped while it ran, with none.
 #[tokio::test]
 async fn timeout_during_the_cancel_wait_keeps_the_await_call_that_returned() {
     for route in [Route::Inline, Route::Task] {
@@ -1238,7 +1245,7 @@ async fn timeout_during_the_cancel_wait_keeps_the_await_call_that_returned() {
         assert_eq!(text(&results[1].1), "saved", "{route:?}");
         assert_eq!(chunks.results(), results, "{route:?}");
         assert_eq!(chunks.marked(), ["toolu_f"], "{route:?}");
-        assert_eq!(chunks.after_hooks(), 0, "{route:?}");
+        assert_eq!(chunks.after_ids(), ["toolu_f"], "{route:?}");
         assert_eq!(chunks.closing_hooks(), 1, "{route:?}");
         check_pairing(chat.messages()).unwrap();
     }
@@ -1309,7 +1316,7 @@ impl ChatMiddleware for DefersD {
 
 /// Resuming a suspension: an approved `Await` call that cancels the
 /// resumed run is waited for and keeps what it returned, marked
-/// cancelled, without the `after` hooks.
+/// cancelled, after its `after` hooks.
 #[tokio::test]
 async fn resumed_await_call_is_waited_for_when_the_run_is_cancelled() {
     for route in [Route::Inline, Route::Task] {
@@ -1353,7 +1360,7 @@ async fn resumed_await_call_is_waited_for_when_the_run_is_cancelled() {
         assert_eq!(results.len(), 1, "{route:?}");
         assert_eq!(text(&results[0].1), "saved", "{route:?}");
         assert_eq!(chunks.marked(), ["toolu_d"], "{route:?}");
-        assert_eq!(chunks.after_hooks(), 0, "{route:?}");
+        assert_eq!(chunks.after_ids(), ["toolu_d"], "{route:?}");
         assert_eq!(chunks.closing_hooks(), 2, "{route:?}");
         check_pairing(chat.messages()).unwrap();
     }

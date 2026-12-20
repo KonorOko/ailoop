@@ -740,8 +740,9 @@ impl ChatMiddleware for Closes {
 
 /// A run cancellation while the engine waits for an `Await` call that
 /// `cancel_tool` stopped: the engine keeps waiting, the call keeps what
-/// the tool returned, marked cancelled, the run ends aborted by the
-/// cancellation, and each middleware gets one closing hook.
+/// the tool returned, marked cancelled and through its `after` hooks,
+/// the run ends aborted by the cancellation, and each middleware gets
+/// one closing hook.
 #[tokio::test]
 async fn run_cancel_while_awaiting_a_cancelled_call_keeps_waiting() {
     let control = RunControl::new();
@@ -776,7 +777,10 @@ async fn run_cancel_while_awaiting_a_cancelled_call_keeps_waiting() {
     assert!(cancelled_of(&chunks, "t1"));
     assert_eq!(count_results(&chunks, "t1"), 1);
     assert_eq!(committed_results(&chunks), pairs(&[("t1", REAL_FAILURE)]));
-    assert!(hooks.after.lock().unwrap().is_empty());
+    let after = hooks.after.lock().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, "t1");
+    assert_error(&after[0].1, REAL_FAILURE);
     assert_eq!(closes.count.load(Ordering::SeqCst), 1);
 }
 
