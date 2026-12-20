@@ -381,12 +381,14 @@ async fn run_finished_chunk(
 /// ([`run_after_hooks`]); the others get no tool hook (the tool never
 /// ran, or the abort stopped it). The hooks of the whole step share one
 /// deadline, [`CLOSE_DEADLINE`] from [`RunGuard::start_closing`], which
-/// the caller may have called already. The step's results are stored,
-/// the run's messages committed, and the abort hooks fired. Returns the
-/// chunks to yield, with `RunFinished` last.
+/// the caller may have called already. A call answered on resume
+/// ([`ResumeDecision::Answer`]) whose turn never came goes through them
+/// too. The step's results are stored, the run's messages committed, and
+/// the abort hooks fired. Returns the chunks to yield, with `RunFinished`
+/// last.
 async fn abort_step(
     guard: &RunGuard,
-    step_id: &StepId,
+    step: ClosingStep<'_>,
     reason: AbortReason,
     usage: Usage,
     run_msgs: &mut RunMessages<'_>,
@@ -395,6 +397,7 @@ async fn abort_step(
 ) -> Vec<StreamChunk> {
     let middlewares = guard.middlewares();
     let run_id = &guard.run_id;
+    let step_id = step.id;
     let closes_at = guard.start_closing();
     let mut chunks = Vec::new();
     for call in unanswered {
@@ -402,9 +405,23 @@ async fn abort_step(
             // Nothing to run: the answer given on resume stands.
             PendingCall::Decided {
                 id,
+                name,
+                args,
                 decision: ResumeDecision::Answer { content },
-                ..
-            } => (id, content, false),
+            } => {
+                let call = ToolCallInfo::new(run_id.clone(), step_id.clone(), id.clone(), name);
+                let hooked = run_after_hooks(
+                    guard,
+                    &call,
+                    &args,
+                    content,
+                    true,
+                    HookRace::Closing(reason.clone(), closes_at),
+                )
+                .await;
+                step.answered(&id, &hooked);
+                (id, hooked.content, false)
+            }
             PendingCall::Run { id, .. } | PendingCall::Decided { id, .. } => {
                 (id, not_run_result(&reason), false)
             }
@@ -426,7 +443,7 @@ async fn abort_step(
                 cancelled,
                 raw,
             } => {
-                let (content, _) = run_after_hooks(
+                let hooked = run_after_hooks(
                     guard,
                     &call,
                     &args,
@@ -435,6 +452,8 @@ async fn abort_step(
                     HookRace::Closing(reason.clone(), closes_at),
                 )
                 .await;
+                step.answered(&call.call_id, &hooked);
+                let content = hooked.content;
                 if moved {
                     let chunk = StreamChunk::tool_backgrounded(
                         run_id.clone(),
@@ -493,15 +512,17 @@ async fn abort_step(
 /// Aborts a run before its first step. A resumed run that never got
 /// to the suspended step still closes it, as [`abort_step`] would: the
 /// calls answered in the suspended run keep their result, a call
-/// answered on resume ([`ResumeDecision::Answer`]) gets that answer,
-/// and every other one is answered as not run, so the history the run
-/// commits has no `tool_use` without its `tool_result`.
+/// answered on resume ([`ResumeDecision::Answer`]) gets that answer
+/// after its `after` hooks, and every other one is answered as not run,
+/// so the history the run commits has no `tool_use` without its
+/// `tool_result`. `record` is the resumed run's ledger.
 async fn abort_before_step(
     guard: &RunGuard,
     resuming: Option<Resume>,
     reason: AbortReason,
     usage: Usage,
     run_msgs: &mut RunMessages<'_>,
+    record: Option<&ResumeLedger>,
 ) -> Vec<StreamChunk> {
     let Some(Resume {
         suspension,
@@ -542,7 +563,7 @@ async fn abort_before_step(
         .collect();
     abort_step(
         guard,
-        &suspension.step_id,
+        ClosingStep::new(&suspension.step_id, record),
         reason,
         usage,
         run_msgs,
@@ -550,6 +571,30 @@ async fn abort_before_step(
         unanswered,
     )
     .await
+}
+
+/// The step `abort_step` closes: its id and, for the resumed step of a
+/// resumed run, where to record the calls that end with their `after`
+/// hooks done.
+struct ClosingStep<'a> {
+    id: &'a StepId,
+    record: Option<&'a ResumeLedger>,
+}
+
+impl<'a> ClosingStep<'a> {
+    fn new(id: &'a StepId, record: Option<&'a ResumeLedger>) -> Self {
+        Self { id, record }
+    }
+
+    /// Records the call's result if every `_mut` hook of it finished:
+    /// resuming again then does not repeat or re-decide it.
+    fn answered(&self, call_id: &str, hooked: &AfterHooks) {
+        if hooked.transformed
+            && let Some(record) = self.record
+        {
+            record.answered(call_id, hooked.content.clone());
+        }
+    }
 }
 
 /// Runs `chunk` through every middleware's `on_chunk_mut`, then their
@@ -622,9 +667,18 @@ async fn drive_after_hook(
     }
 }
 
+/// What [`run_after_hooks`] leaves of a call.
+struct AfterHooks {
+    content: ToolResultContent,
+    /// The reason of the run's abort, if it came during the hooks.
+    aborted: Option<AbortReason>,
+    /// Every `_mut` hook finished, so `content` is the processed one and
+    /// not the engine's fallback.
+    transformed: bool,
+}
+
 /// Runs the `after` hooks of one call: every `_mut` hook in order, then
-/// every observer. Returns the call's content and, if the run's abort
-/// came during them, its reason. The step's closing rules apply from the
+/// every observer. The step's closing rules apply from the
 /// abort on (and for the whole call if `race` is [`HookRace::Closing`]):
 /// no hook starts once the deadline passed, and one still running at the
 /// deadline is let go of.
@@ -643,13 +697,17 @@ async fn run_after_hooks(
     mut content: ToolResultContent,
     raw: bool,
     mut race: HookRace<'_>,
-) -> (ToolResultContent, Option<AbortReason>) {
+) -> AfterHooks {
     for mw in guard.middlewares() {
         let saved = (!raw).then(|| content.clone());
         let hook = mw.on_after_tool_call_mut(call, args, &mut content);
         if let Err(reason) = drive_after_hook(guard, hook, &mut race).await {
             let content = saved.unwrap_or_else(|| withheld_result(&reason));
-            return (content, Some(reason));
+            return AfterHooks {
+                content,
+                aborted: Some(reason),
+                transformed: false,
+            };
         }
     }
     for mw in guard.middlewares() {
@@ -658,7 +716,11 @@ async fn run_after_hooks(
             break;
         }
     }
-    (content, race.reason())
+    AfterHooks {
+        content,
+        aborted: race.reason(),
+        transformed: true,
+    }
 }
 
 /// The result recorded for a deferred call denied on resume.
@@ -1181,6 +1243,7 @@ fn run_engine<'a, M: CompletionModel>(
                 Err(reason) => {
                     let chunks = abort_before_step(
                         &guard, resuming.take(), reason, Usage::default(), &mut run_msgs,
+                        ledger.as_ref(),
                     ).await;
                     for chunk in chunks { yield chunk; }
                     return;
@@ -1191,7 +1254,7 @@ fn run_engine<'a, M: CompletionModel>(
                 HookAction::Terminate {reason} => {
                     let chunks = abort_before_step(
                         &guard, resuming.take(), AbortReason::terminated(reason),
-                        Usage::default(), &mut run_msgs,
+                        Usage::default(), &mut run_msgs, ledger.as_ref(),
                     ).await;
                     for chunk in chunks { yield chunk; }
                     return;
@@ -1254,7 +1317,7 @@ fn run_engine<'a, M: CompletionModel>(
                 // suspended one.
                 let chunks = abort_before_step(
                     &guard, resuming.take(), AbortReason::MaxIterations(config.max_iterations),
-                    usage_run + delegated.total(), &mut run_msgs,
+                    usage_run + delegated.total(), &mut run_msgs, ledger.as_ref(),
                 ).await;
                 for chunk in chunks { yield chunk; }
                 return;
@@ -1445,7 +1508,7 @@ fn run_engine<'a, M: CompletionModel>(
                             run_msgs.push(Message::Assistant { blocks: assistant_blocks });
                         }
                         let chunks = abort_step(
-                            &guard, &step_id, reason, usage_run + delegated.total(),
+                            &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                             &mut run_msgs, Vec::new(), tool_calls,
                         ).await;
                         for chunk in chunks { yield chunk; }
@@ -1752,7 +1815,7 @@ fn run_engine<'a, M: CompletionModel>(
                             let unanswered: Vec<PendingCall> = slots.into_iter().map(|slot| slot.into_aborted(&reason))
                                 .chain(std::iter::once(current)).chain(gating).chain(pending).collect();
                             let chunks = abort_step(
-                                &guard, &step_id, reason, usage_run + delegated.total(),
+                                &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                                 &mut run_msgs, tools_result, unanswered,
                             ).await;
                             for chunk in chunks { yield chunk; }
@@ -1769,7 +1832,7 @@ fn run_engine<'a, M: CompletionModel>(
                             let unanswered: Vec<PendingCall> = slots.into_iter().map(|slot| slot.into_aborted(&reason))
                                 .chain(std::iter::once(current)).chain(gating).chain(pending).collect();
                             let chunks = abort_step(
-                                &guard, &step_id, reason, usage_run + delegated.total(),
+                                &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                                 &mut run_msgs, tools_result, unanswered,
                             ).await;
                             for chunk in chunks { yield chunk; }
@@ -2006,7 +2069,7 @@ fn run_engine<'a, M: CompletionModel>(
                     let unanswered: Vec<PendingCall> = slots.into_iter().map(|slot| slot.into_aborted(&reason))
                         .chain(pending).collect();
                     let chunks = abort_step(
-                        &guard, &step_id, reason, usage_run + delegated.total(),
+                        &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                         &mut run_msgs, tools_result, unanswered,
                     ).await;
                     for chunk in chunks { yield chunk; }
@@ -2032,10 +2095,13 @@ fn run_engine<'a, M: CompletionModel>(
                             // Output-transform phase: every `_mut` runs before any
                             // observer, so observers and the engine's emitted
                             // `ToolResult` chunk all see the same mutated result.
-                            let (content, abort_reason) = run_after_hooks(
+                            let AfterHooks { content, aborted: abort_reason, transformed } = run_after_hooks(
                                 &guard, &call, &args, content, raw, HookRace::Open(&mut abort_fut),
                             ).await;
                             if let Some(reason) = abort_reason {
+                                if transformed && let Some(ledger) = &record {
+                                    ledger.answered(&id, content.clone());
+                                }
                                 let current = if moved {
                                     PendingCall::Backgrounded { id, content }
                                 } else if cancelled {
@@ -2048,7 +2114,7 @@ fn run_engine<'a, M: CompletionModel>(
                                     .chain(answering.map(|slot| slot.into_aborted(&reason)))
                                     .chain(pending).collect();
                                 let chunks = abort_step(
-                                    &guard, &step_id, reason, usage_run + delegated.total(),
+                                    &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                                     &mut run_msgs, tools_result, unanswered,
                                 ).await;
                                 for chunk in chunks { yield chunk; }
@@ -2127,7 +2193,7 @@ fn run_engine<'a, M: CompletionModel>(
                             .collect()
                     };
                     let chunks = abort_step(
-                        &guard, &step_id, reason, usage_run + delegated.total(),
+                        &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                         &mut run_msgs, tools_result, unanswered,
                     ).await;
                     for chunk in chunks { yield chunk; }
@@ -2226,7 +2292,7 @@ fn run_engine<'a, M: CompletionModel>(
                     Ok(d) => d,
                     Err(reason) => {
                         let chunks = abort_step(
-                            &guard, &step_id, reason, usage_run + delegated.total(),
+                            &guard, ClosingStep::new(&step_id, record.as_ref()), reason, usage_run + delegated.total(),
                             &mut run_msgs, tools_result, Vec::new(),
                         ).await;
                         for chunk in chunks { yield chunk; }

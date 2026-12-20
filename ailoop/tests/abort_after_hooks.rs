@@ -12,15 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ailoop::{
-    AbortReason, CancelPolicy, CancellationToken, ChatMiddleware, ChatRequest, ContinueDecision,
-    Conversation, FinishReason, HookAction, Message, ResumeDecision, RunControl, RunErrorInfo,
-    RunFinishedInfo, RunId, RunOptions, RunOutcome, RunStartInfo, Sanitize, StepInfo, StreamChunk,
-    ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent, TurnEndInfo,
-    UserBlock,
+    AbortReason, CallState, CancelPolicy, CancellationToken, ChatMiddleware, ChatRequest,
+    ContinueDecision, Conversation, FinishReason, HookAction, Message, ResumeDecision, RunControl,
+    RunErrorInfo, RunFinishedInfo, RunId, RunOptions, RunOutcome, RunStartInfo, Sanitize, StepInfo,
+    StreamChunk, ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent,
+    TurnEndInfo, UserBlock,
 };
 use ailoop_core::testing::ScriptedModel;
 use ailoop_tools::{ToolContext, ToolDyn};
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -102,6 +103,7 @@ fn assert_aborted_while_running(content: &ToolResultContent, reason: &str) {
 #[derive(Default)]
 struct Returns {
     token: Mutex<Option<CancellationToken>>,
+    calls: AtomicUsize,
 }
 
 #[async_trait]
@@ -117,6 +119,7 @@ impl ToolDyn for Returns {
     }
     async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
         *self.token.lock().unwrap() = Some(ctx.cancellation().clone());
+        self.calls.fetch_add(1, Ordering::SeqCst);
         ToolResultContent::text(SECRET)
     }
 }
@@ -247,6 +250,8 @@ struct Probe {
     skip: Vec<&'static str>,
     /// Calls whose `before` hook defers them.
     defer: Vec<&'static str>,
+    /// Calls whose `before` hook ends the run with `Terminate`.
+    terminate: Vec<&'static str>,
     /// Calls whose `before` hook stops them with `cancel_tool`.
     cancel_in_before: Vec<&'static str>,
     control: Option<RunControl>,
@@ -254,6 +259,8 @@ struct Probe {
     mut_delay: Duration,
     /// Calls whose `_mut` hook never ends.
     hang_mut: Vec<&'static str>,
+    /// Calls whose `_mut` hook never ends the first time it runs.
+    hang_mut_once: Mutex<Vec<&'static str>>,
     /// Calls whose `_mut` hook appends a note and then never ends.
     edit_then_hang_mut: Vec<&'static str>,
     /// Calls whose observer never ends.
@@ -291,6 +298,10 @@ struct Probe {
     events: Mutex<Vec<String>>,
     cancelled_when_first_hook_ran: Mutex<Vec<bool>>,
     observer_done: Mutex<Vec<String>>,
+    /// The identity each `_mut` hook was given.
+    infos: Mutex<Vec<ToolCallInfo>>,
+    /// The `step_id` of each `StepStarted` chunk.
+    steps: Mutex<Vec<String>>,
 }
 
 impl Probe {
@@ -330,6 +341,12 @@ impl Probe {
     fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
     }
+    fn infos(&self) -> Vec<ToolCallInfo> {
+        self.infos.lock().unwrap().clone()
+    }
+    fn steps(&self) -> Vec<String> {
+        self.steps.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -345,7 +362,11 @@ impl ChatMiddleware for Probe {
         if self.hang_before.contains(&id) || self.hang_before_cancelling.contains(&id) {
             std::future::pending::<()>().await;
         }
-        if self.skip.contains(&id) {
+        if self.terminate.contains(&id) {
+            ToolDecision::Terminate {
+                reason: "stop".into(),
+            }
+        } else if self.skip.contains(&id) {
             ToolDecision::Skip {
                 reason: "nope".into(),
             }
@@ -365,6 +386,7 @@ impl ChatMiddleware for Probe {
         result: &mut ToolResultContent,
     ) {
         let id = call.call_id.as_str();
+        self.infos.lock().unwrap().push(call.clone());
         self.mut_started.lock().unwrap().push(id.to_string());
         if let Some(order) = &self.order {
             order
@@ -389,6 +411,15 @@ impl ChatMiddleware for Probe {
             std::future::pending::<()>().await;
         }
         if self.hang_mut.contains(&id) {
+            std::future::pending::<()>().await;
+        }
+        let hangs_now = {
+            let mut once = self.hang_mut_once.lock().unwrap();
+            once.iter()
+                .position(|call| *call == id)
+                .map(|at| once.remove(at))
+        };
+        if hangs_now.is_some() {
             std::future::pending::<()>().await;
         }
         let extra = self
@@ -458,6 +489,9 @@ impl ChatMiddleware for Probe {
                     token.cancel();
                     *watched = None;
                 }
+            }
+            StreamChunk::StepStarted { step_id, .. } => {
+                self.steps.lock().unwrap().push(format!("{step_id:?}"));
             }
             StreamChunk::ToolBackgrounded { call_id, .. } => {
                 self.events
@@ -1940,4 +1974,867 @@ async fn abort_in_the_before_hook_of_a_later_call_on_cancellation() {
 #[tokio::test(start_paused = true)]
 async fn abort_in_the_before_hook_of_a_later_call_on_timeout() {
     abort_in_the_before_hook_of_a_later_call(Abort::Timeout).await;
+}
+
+fn text_turn(text: &str) -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::TextDelta { delta: text.into() },
+        StreamChunk::TurnFinished {
+            reason: FinishReason::EndTurn,
+            usage: ailoop::Usage::default(),
+            service_tier: None,
+            model: None,
+        },
+    ]
+}
+
+const INTERRUPTED: &str = "Tool interrupted while running: the resumed run ended before it \
+                           finished; it may have partly completed";
+
+impl Abort {
+    fn finish(self) -> FinishReason {
+        FinishReason::Aborted(match self {
+            Abort::Cancel => AbortReason::Cancelled,
+            Abort::Timeout => AbortReason::Timeout(TIMEOUT),
+        })
+    }
+}
+
+/// Not concurrency safe, so a call to it is a batch of its own.
+struct Plain;
+
+#[async_trait]
+impl ToolDyn for Plain {
+    fn name(&self) -> &str {
+        "plain"
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition("plain")
+    }
+    async fn call(&self, _: Value, _: &ToolContext) -> ToolResultContent {
+        ToolResultContent::text("plain")
+    }
+}
+
+/// `Stall` that counts the times it started.
+struct Hangs {
+    cancel: Option<CancellationToken>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ToolDyn for Hangs {
+    fn name(&self) -> &str {
+        "stall"
+    }
+    fn tool_definition(&self) -> ToolDefinition {
+        definition("stall")
+    }
+    fn concurrency_safe(&self) -> bool {
+        true
+    }
+    async fn call(&self, _: Value, _: &ToolContext) -> ToolResultContent {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(token) = &self.cancel {
+            token.cancel();
+        }
+        std::future::pending().await
+    }
+}
+
+/// Keeps the messages of every request the model got.
+#[derive(Default)]
+struct Requests {
+    seen: Mutex<Vec<Vec<Message>>>,
+}
+
+#[async_trait]
+impl ChatMiddleware for Requests {
+    async fn on_chat_request(&self, _: &StepInfo, req: &mut ChatRequest) {
+        self.seen.lock().unwrap().push(req.messages.clone());
+    }
+}
+
+/// On a resumed run, ends or stalls `on_run_started`.
+struct AtStart {
+    /// Ends the run with `Terminate`.
+    terminate: bool,
+    /// Cancelled before the hook never ends.
+    cancel: Option<CancellationToken>,
+}
+
+#[async_trait]
+impl ChatMiddleware for AtStart {
+    async fn on_run_started(&self, run: &RunStartInfo<'_>) -> HookAction {
+        if run.config.resumed_from.is_none() {
+            return HookAction::Continue;
+        }
+        if self.terminate {
+            return HookAction::Terminate {
+                reason: "stop".into(),
+            };
+        }
+        if let Some(token) = &self.cancel {
+            token.cancel();
+        }
+        std::future::pending().await
+    }
+}
+
+/// Sleeps `by` when the `ToolResult` chunk of `call` arrives, a hook the
+/// run does not race against its abort.
+struct SleepAfter {
+    call: &'static str,
+    by: Duration,
+}
+
+#[async_trait]
+impl ChatMiddleware for SleepAfter {
+    async fn on_chunk(&self, chunk: &StreamChunk) {
+        if matches!(chunk, StreamChunk::ToolResult { call_id, .. } if call_id == self.call) {
+            tokio::time::sleep(self.by).await;
+        }
+    }
+}
+
+fn resumable(
+    tools: Vec<Arc<dyn ToolDyn>>,
+    middlewares: Vec<Arc<dyn ChatMiddleware>>,
+    turns: Vec<Vec<StreamChunk>>,
+    concurrency: usize,
+) -> (Conversation<ScriptedModel>, Vec<Arc<Counted>>) {
+    let mut builder =
+        Conversation::builder(ScriptedModel::new(turns)).tool_concurrency(concurrency);
+    for tool in tools {
+        builder = builder.tool_dyn(tool);
+    }
+    let counted: Vec<Arc<Counted>> = middlewares.into_iter().map(Counted::new).collect();
+    for middleware in &counted {
+        builder = builder.middleware(middleware.clone());
+    }
+    (builder.build().expect("build"), counted)
+}
+
+/// Runs the first turn of `chat`, which must suspend, and returns the id
+/// of the suspended step.
+async fn suspend(chat: &mut Conversation<ScriptedModel>) -> String {
+    let first = chat.run("hi").await.expect("suspends");
+    assert_eq!(first.finish_reason, FinishReason::Suspended);
+    format!("{:?}", chat.suspension().expect("suspended").step_id)
+}
+
+fn decided(list: Vec<(&str, ResumeDecision)>) -> Vec<(String, ResumeDecision)> {
+    list.into_iter()
+        .map(|(id, decision)| (id.to_string(), decision))
+        .collect()
+}
+
+struct Resumed {
+    outcome: RunOutcome,
+    /// How long the resumed run took after the abort started.
+    closing_took: Duration,
+    /// The id of the step the suspension holds.
+    suspended_step: String,
+}
+
+impl Resumed {
+    fn results(&self) -> Vec<(String, ToolResultContent)> {
+        tool_results(&self.outcome.new_messages)
+    }
+
+    fn content(&self, id: &str) -> ToolResultContent {
+        self.results()
+            .into_iter()
+            .find(|(call, _)| call == id)
+            .unwrap_or_else(|| panic!("no result for {id}"))
+            .1
+    }
+
+    fn abort_reason(&self) -> String {
+        match &self.outcome.finish_reason {
+            FinishReason::Aborted(reason) => reason.to_string(),
+            other => panic!("the run was not aborted: {other:?}"),
+        }
+    }
+}
+
+/// Suspends a step with every call of `call_list` deferred, and resumes
+/// it with `decisions` and `options`, which abort the run `abort_at`
+/// after it starts.
+async fn resume_aborted(
+    tools: Vec<Arc<dyn ToolDyn>>,
+    middlewares: Vec<Arc<dyn ChatMiddleware>>,
+    call_list: &[(&str, &str)],
+    decisions: Vec<(&str, ResumeDecision)>,
+    options: RunOptions,
+    abort_at: Duration,
+) -> Resumed {
+    let (mut chat, counted) =
+        resumable(tools, middlewares, vec![calls(call_list)], call_list.len());
+    let suspended_step = suspend(&mut chat).await;
+    let start = Instant::now();
+    let outcome = chat
+        .resume_with_options(decided(decisions), options)
+        .await
+        .expect("aborts are Ok");
+    let closing_took = start.elapsed() - abort_at;
+    assert!(matches!(outcome.finish_reason, FinishReason::Aborted(_)));
+    assert!(chat.suspension().is_none());
+    for (which, middleware) in counted.iter().enumerate() {
+        assert_eq!(
+            middleware.closings.load(Ordering::SeqCst),
+            2,
+            "middleware {which} must get one closing hook for each of the two runs"
+        );
+    }
+    Resumed {
+        outcome,
+        closing_took,
+        suspended_step,
+    }
+}
+
+fn not_run(reason: &str) -> String {
+    format!("Tool not run: the run was aborted ({reason})")
+}
+
+fn assert_no_secret(resumed: &Resumed, probe: &Probe) {
+    assert!(!format!("{:?}", resumed.outcome.new_messages).contains(SECRET));
+    assert!(!format!("{:?}", probe.results()).contains(SECRET));
+}
+
+/// `Terminate` in the `before` hook of a call ends the batch: the call
+/// skipped before it goes through its hooks once, and the call that
+/// ended the run and the ones after it are answered as not run.
+#[tokio::test(start_paused = true)]
+async fn terminate_passes_the_calls_skipped_before_it_through_the_hooks() {
+    let probe = Arc::new(Probe {
+        skip: vec!["s"],
+        terminate: vec!["t"],
+        suffix: "!",
+        ..Probe::default()
+    });
+    let (mut chat, counted) = resumable(
+        vec![Arc::new(Returns::default())],
+        vec![probe.clone()],
+        vec![calls(&[
+            ("s", "returns"),
+            ("t", "returns"),
+            ("u", "returns"),
+        ])],
+        3,
+    );
+    let outcome = chat.run("hi").await.expect("aborts are Ok");
+    let FinishReason::Aborted(reason) = &outcome.finish_reason else {
+        panic!("the run was not aborted: {:?}", outcome.finish_reason);
+    };
+    assert!(matches!(reason, AbortReason::ToolTerminated { .. }));
+    let results = tool_results(&outcome.new_messages);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["s", "t", "u"]);
+    assert_eq!(text(&results[0].1), "Tool skipped: nope!");
+    assert_eq!(text(&results[1].1), not_run(&reason.to_string()));
+    assert_eq!(text(&results[2].1), not_run(&reason.to_string()));
+    assert_eq!(probe.mut_started(), ["s"]);
+    assert_eq!(probe.observed_ids(), ["s"]);
+    assert_eq!(probe.chunk_results(), results);
+    counted[0].assert_closed_once(0);
+}
+
+/// An answer given on resume whose turn never came, because an earlier
+/// call of the step ended the run, goes through the hooks once and
+/// reaches the history and the chunk transformed. With a `_mut` hook
+/// that never ends it is the fixed text, and the raw answer is nowhere.
+async fn unturned_answer_in_the_step(abort: Abort, hang: bool) {
+    let token = CancellationToken::new();
+    let probe = Probe {
+        defer: vec!["s", "d"],
+        hang_mut: if hang { vec!["d"] } else { vec![] },
+        ..Probe::default()
+    }
+    .with_token(&token);
+    let resumed = resume_aborted(
+        vec![Arc::new(Returns::default()), abort.stall(&token)],
+        vec![probe.clone()],
+        &[("s", "stall"), ("d", "returns")],
+        vec![
+            ("s", ResumeDecision::Approve),
+            ("d", ResumeDecision::answer(SECRET)),
+        ],
+        abort.options(&token),
+        abort.at(),
+    )
+    .await;
+    assert_eq!(resumed.outcome.finish_reason, abort.finish());
+    assert_eq!(
+        resumed.closing_took,
+        if hang { CLOSE } else { Duration::ZERO }
+    );
+    assert_aborted_while_running(&resumed.content("s"), &abort.reason());
+    if hang {
+        assert_withheld(&resumed.content("d"), &abort.reason());
+        assert!(probe.observed_ids().is_empty());
+    } else {
+        assert_eq!(text(&resumed.content("d")), REDACTED);
+        assert_eq!(probe.observed_ids(), ["d"]);
+    }
+    assert_eq!(probe.mut_started(), ["d"]);
+    let infos = probe.infos();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(
+        (infos[0].call_id.as_str(), infos[0].name.as_str()),
+        ("d", "returns")
+    );
+    assert_eq!(
+        format!("{:?}", infos[0].step_id),
+        probe.steps()[1],
+        "the step of the resumed run"
+    );
+    assert_eq!(probe.chunk_results(), resumed.results());
+    assert_no_secret(&resumed, &probe);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_on_cancellation() {
+    unturned_answer_in_the_step(Abort::Cancel, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_on_timeout() {
+    unturned_answer_in_the_step(Abort::Timeout, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_is_withheld_when_its_hook_hangs_on_cancellation() {
+    unturned_answer_in_the_step(Abort::Cancel, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_is_withheld_when_its_hook_hangs_on_timeout() {
+    unturned_answer_in_the_step(Abort::Timeout, true).await;
+}
+
+/// What stops a resumed run before its first step.
+#[derive(Clone, Copy, Debug)]
+enum Before {
+    /// `on_run_started` returns `Terminate`.
+    Terminate,
+    /// The run is cancelled during `on_run_started`.
+    Cancel,
+    /// The timeout passes during `on_run_started`.
+    Timeout,
+    /// `max_iterations(0)`.
+    MaxIterations,
+}
+
+/// The same for a run aborted before the step: the answer goes through
+/// the hooks of every middleware, the one that never saw
+/// `on_run_started` included, with the step of the suspension. A call
+/// approved or denied on resume is answered as not run, with no hook.
+async fn unturned_answer_before_the_step(before: Before, hang: bool) {
+    let token = CancellationToken::new();
+    let probe = Arc::new(Probe {
+        defer: vec!["d", "a", "n"],
+        hang_mut: if hang { vec!["d"] } else { vec![] },
+        ..Probe::default()
+    });
+    let (start, options, abort_at, finish): (
+        Option<Arc<dyn ChatMiddleware>>,
+        RunOptions,
+        Duration,
+        FinishReason,
+    ) = match before {
+        Before::Terminate => (
+            Some(Arc::new(AtStart {
+                terminate: true,
+                cancel: None,
+            })),
+            RunOptions::new(),
+            Duration::ZERO,
+            FinishReason::Aborted(AbortReason::terminated("stop")),
+        ),
+        Before::Cancel => (
+            Some(Arc::new(AtStart {
+                terminate: false,
+                cancel: Some(token.clone()),
+            })),
+            RunOptions::new().cancellation(token),
+            Duration::ZERO,
+            FinishReason::Aborted(AbortReason::Cancelled),
+        ),
+        Before::Timeout => (
+            Some(Arc::new(AtStart {
+                terminate: false,
+                cancel: None,
+            })),
+            RunOptions::new().timeout(TIMEOUT),
+            TIMEOUT,
+            FinishReason::Aborted(AbortReason::Timeout(TIMEOUT)),
+        ),
+        Before::MaxIterations => (
+            None,
+            RunOptions::new().max_iterations(0),
+            Duration::ZERO,
+            FinishReason::Aborted(AbortReason::MaxIterations(0)),
+        ),
+    };
+    let mut middlewares: Vec<Arc<dyn ChatMiddleware>> = start.into_iter().collect();
+    middlewares.push(probe.clone());
+    let resumed = resume_aborted(
+        vec![Arc::new(Returns::default())],
+        middlewares,
+        &[("d", "returns"), ("a", "returns"), ("n", "returns")],
+        vec![
+            ("d", ResumeDecision::answer(SECRET)),
+            ("a", ResumeDecision::Approve),
+            ("n", ResumeDecision::deny("no")),
+        ],
+        options,
+        abort_at,
+    )
+    .await;
+    assert_eq!(resumed.outcome.finish_reason, finish, "{before:?}");
+    assert_eq!(
+        resumed.closing_took,
+        if hang { CLOSE } else { Duration::ZERO },
+        "{before:?}"
+    );
+    let ids: Vec<String> = resumed.results().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["d", "a", "n"], "{before:?}");
+    if hang {
+        assert_withheld(&resumed.content("d"), &resumed.abort_reason());
+        assert!(probe.observed_ids().is_empty());
+    } else {
+        assert_eq!(text(&resumed.content("d")), REDACTED, "{before:?}");
+        assert_eq!(probe.observed_ids(), ["d"], "{before:?}");
+    }
+    for id in ["a", "n"] {
+        let content = resumed.content(id);
+        assert!(content.is_error);
+        assert_eq!(
+            text(&content),
+            not_run(&resumed.abort_reason()),
+            "{before:?}"
+        );
+    }
+    assert_eq!(probe.mut_started(), ["d"], "{before:?}");
+    let infos = probe.infos();
+    assert_eq!(infos.len(), 1, "{before:?}");
+    assert_eq!(
+        (infos[0].call_id.as_str(), infos[0].name.as_str()),
+        ("d", "returns")
+    );
+    assert_eq!(
+        format!("{:?}", infos[0].step_id),
+        resumed.suspended_step,
+        "{before:?}: the step of the suspension"
+    );
+    assert_eq!(probe.chunk_results(), resumed.results(), "{before:?}");
+    assert_no_secret(&resumed, &probe);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_when_on_run_started_terminates() {
+    unturned_answer_before_the_step(Before::Terminate, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_when_cancelled_in_on_run_started() {
+    unturned_answer_before_the_step(Before::Cancel, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_when_on_run_started_times_out() {
+    unturned_answer_before_the_step(Before::Timeout, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_passes_through_the_hooks_with_no_iterations() {
+    unturned_answer_before_the_step(Before::MaxIterations, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unturned_answer_is_withheld_when_its_hook_hangs_before_the_step() {
+    for before in [
+        Before::Terminate,
+        Before::Cancel,
+        Before::Timeout,
+        Before::MaxIterations,
+    ] {
+        unturned_answer_before_the_step(before, true).await;
+    }
+}
+
+/// A call decided on resume that gets its turn in a batch the timeout
+/// aborts goes through the hooks like one a cancellation aborts: the
+/// first call's chunk takes long enough to bring the deadline.
+async fn resumed_call_passes_through_the_hooks_on_timeout(
+    decision: ResumeDecision,
+    expected: &str,
+) {
+    let probe = Arc::new(Probe {
+        defer: vec!["d1", "d2"],
+        ..Probe::default()
+    });
+    let resumed = resume_aborted(
+        vec![Arc::new(Returns::default())],
+        vec![
+            probe.clone(),
+            Arc::new(SleepAfter {
+                call: "d1",
+                by: TIMEOUT,
+            }),
+        ],
+        &[("d1", "returns"), ("d2", "returns"), ("q", "returns")],
+        vec![("d1", ResumeDecision::answer(SECRET)), ("d2", decision)],
+        RunOptions::new().timeout(TIMEOUT),
+        TIMEOUT,
+    )
+    .await;
+    assert_eq!(resumed.outcome.finish_reason, Abort::Timeout.finish());
+    let results = resumed.results();
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["d1", "d2", "q"]);
+    assert_eq!(text(&results[0].1), REDACTED);
+    assert_eq!(text(&results[1].1), expected);
+    assert_eq!(text(&results[2].1), REDACTED, "answered in the first run");
+    assert_eq!(probe.observed_ids(), ["q", "d1", "d2"]);
+    assert_eq!(resumed.closing_took, Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_answered_on_resume_passes_through_the_hooks_when_the_run_times_out() {
+    resumed_call_passes_through_the_hooks_on_timeout(
+        ResumeDecision::answer(ToolResultContent::text(SECRET)),
+        REDACTED,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_denied_on_resume_passes_through_the_hooks_when_the_run_times_out() {
+    resumed_call_passes_through_the_hooks_on_timeout(ResumeDecision::deny("no"), "Tool denied: no")
+        .await;
+}
+
+/// `(call_id, state)` of the calls of the conversation's suspension:
+/// `answered: <text>`, `deferred` or `waiting`.
+fn call_states(chat: &Conversation<ScriptedModel>) -> Vec<(String, String)> {
+    chat.suspension()
+        .expect("the suspension was put back")
+        .calls
+        .iter()
+        .map(|call| {
+            let state = match &call.state {
+                CallState::Answered { content } => format!("answered: {}", text(content)),
+                CallState::Deferred { .. } => "deferred".to_string(),
+                CallState::Waiting => "waiting".to_string(),
+                other => format!("{other:?}"),
+            };
+            (call.call_id.clone(), state)
+        })
+        .collect()
+}
+
+fn states(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(id, state)| (id.to_string(), state.to_string()))
+        .collect()
+}
+
+fn answered(content: &str) -> String {
+    format!("answered: {content}")
+}
+
+/// Polls `stream` until `limit` has passed on the paused clock, then
+/// drops it: the consumer lets go of a run that is still closing.
+async fn let_go_after(mut stream: ailoop::RunStream<'_, ScriptedModel>, limit: Duration) {
+    let mut limit = std::pin::pin!(tokio::time::sleep(limit));
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut limit => break,
+            chunk = stream.next() => {
+                chunk.expect("the run is still closing").expect("no error");
+            }
+        }
+    }
+    drop(stream);
+}
+
+/// Resumes the conversation once more, without an abort, and returns
+/// what the model read: the tool results of its last request.
+async fn resume_and_read(
+    chat: &mut Conversation<ScriptedModel>,
+    requests: &Requests,
+    decisions: Vec<(&str, ResumeDecision)>,
+) -> Vec<(String, ToolResultContent)> {
+    let outcome = chat
+        .resume_with_options(decided(decisions), RunOptions::new())
+        .await
+        .expect("resumes");
+    assert_eq!(outcome.finish_reason, FinishReason::EndTurn);
+    assert!(chat.suspension().is_none());
+    let read = tool_results(requests.seen.lock().unwrap().last().expect("a request"));
+    assert_eq!(read, tool_results(chat.messages()));
+    read
+}
+
+fn texts(results: &[(String, ToolResultContent)]) -> Vec<(&str, &str)> {
+    results
+        .iter()
+        .map(|(id, content)| (id.as_str(), text(content)))
+        .collect()
+}
+
+/// A step the resumed run closes after an abort, the stream let go of
+/// while the second call's hook hangs: the calls that were running or
+/// were hooked in the batch keep what they got, and the rest need their
+/// decision again.
+///
+/// `d` is answered in the resumed run's first batch; `r1` and `r2` return
+/// and `z` is what aborts. `r1` has its hooks done, `r2` is cut off.
+async fn dropped_while_hooked_calls_close(abort: Abort) {
+    let token = CancellationToken::new();
+    let probe = Probe {
+        defer: vec!["d"],
+        hang_mut_once: Mutex::new(vec!["r2"]),
+        ..Probe::default()
+    }
+    .with_token(&token);
+    let returns = Arc::new(Returns::default());
+    let stall = Arc::new(Hangs {
+        cancel: matches!(abort, Abort::Cancel).then(|| token.clone()),
+        calls: AtomicUsize::new(0),
+    });
+    let requests = Arc::new(Requests::default());
+    let (mut chat, _) = resumable(
+        vec![Arc::new(Plain), returns.clone(), stall.clone()],
+        vec![probe.clone(), requests.clone()],
+        vec![
+            calls(&[
+                ("d", "plain"),
+                ("r1", "returns"),
+                ("r2", "returns"),
+                ("z", "stall"),
+            ]),
+            text_turn("done"),
+        ],
+        4,
+    );
+    suspend(&mut chat).await;
+    assert_eq!(
+        call_states(&chat),
+        states(&[
+            ("d", "deferred"),
+            ("r1", "waiting"),
+            ("r2", "waiting"),
+            ("z", "waiting")
+        ])
+    );
+
+    let stream = chat
+        .resume_stream(
+            decided(vec![("d", ResumeDecision::answer(SECRET))]),
+            abort.options(&token),
+        )
+        .await
+        .expect("starts");
+    let_go_after(stream, abort.at() + Duration::from_secs(1)).await;
+
+    assert_eq!(
+        call_states(&chat),
+        [
+            ("d".to_string(), answered(REDACTED)),
+            ("r1".to_string(), answered(REDACTED)),
+            ("r2".to_string(), answered(INTERRUPTED)),
+            ("z".to_string(), answered(INTERRUPTED)),
+        ]
+    );
+    assert!(!format!("{:?}", chat.suspension()).contains(SECRET));
+
+    let read = resume_and_read(&mut chat, &requests, vec![]).await;
+    assert_eq!(
+        texts(&read),
+        [
+            ("d", REDACTED),
+            ("r1", REDACTED),
+            ("r2", INTERRUPTED),
+            ("z", INTERRUPTED)
+        ]
+    );
+    assert_eq!(returns.calls.load(Ordering::SeqCst), 2, "no tool ran again");
+    assert_eq!(stall.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_keeps_the_hooked_calls_whose_hooks_ended_on_cancellation() {
+    dropped_while_hooked_calls_close(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_keeps_the_hooked_calls_whose_hooks_ended_on_timeout() {
+    dropped_while_hooked_calls_close(Abort::Timeout).await;
+}
+
+/// The abort lands in the hook of the first answered call and that hook
+/// ends; the next answer, whose turn never comes, hangs. The stream is
+/// let go of then.
+async fn dropped_after_the_interrupted_hook_ended(abort: Abort) {
+    let token = CancellationToken::new();
+    let mut probe = Probe::aborted_in_mut(abort, "d1", Some(HALF_SECOND));
+    probe.defer = vec!["d1", "d2"];
+    probe.hang_mut_once = Mutex::new(vec!["d2"]);
+    let probe = probe.with_token(&token);
+    let returns = Arc::new(Returns::default());
+    let requests = Arc::new(Requests::default());
+    let (mut chat, _) = resumable(
+        vec![returns.clone()],
+        vec![probe.clone(), requests.clone()],
+        vec![
+            calls(&[("d1", "returns"), ("d2", "returns")]),
+            text_turn("done"),
+        ],
+        2,
+    );
+    suspend(&mut chat).await;
+
+    let stream = chat
+        .resume_stream(
+            decided(vec![
+                ("d1", ResumeDecision::answer(SECRET)),
+                ("d2", ResumeDecision::answer(SECRET)),
+            ]),
+            abort.options(&token),
+        )
+        .await
+        .expect("starts");
+    let_go_after(stream, abort.at() + Duration::from_secs(1)).await;
+
+    assert_eq!(
+        call_states(&chat),
+        [
+            ("d1".to_string(), answered(REDACTED)),
+            ("d2".to_string(), "deferred".to_string()),
+        ]
+    );
+    assert!(!format!("{:?}", chat.suspension()).contains(SECRET));
+
+    let read = resume_and_read(
+        &mut chat,
+        &requests,
+        vec![("d2", ResumeDecision::answer("fine"))],
+    )
+    .await;
+    assert_eq!(texts(&read), [("d1", REDACTED), ("d2", "fine")]);
+    assert_eq!(returns.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_keeps_the_call_whose_hook_the_abort_interrupted_on_cancellation() {
+    dropped_after_the_interrupted_hook_ended(Abort::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_keeps_the_call_whose_hook_the_abort_interrupted_on_timeout() {
+    dropped_after_the_interrupted_hook_ended(Abort::Timeout).await;
+}
+
+/// The call that stops the run is approved; then an answer whose hooks
+/// end, and one whose `_mut` hook hangs: the first stays answered with
+/// the transformed text, the second is not left with the raw one.
+/// With `deny`, the call after the hung one is a denial that never got
+/// its hooks.
+async fn dropped_with_an_answer_already_processed(abort: Abort, deny: bool) {
+    let token = CancellationToken::new();
+    let probe = Probe {
+        defer: vec!["s", "d1", "d2", "d3"],
+        hang_mut_once: Mutex::new(vec!["d2"]),
+        ..Probe::default()
+    }
+    .with_token(&token);
+    let returns = Arc::new(Returns::default());
+    let stall = Arc::new(Hangs {
+        cancel: matches!(abort, Abort::Cancel).then(|| token.clone()),
+        calls: AtomicUsize::new(0),
+    });
+    let requests = Arc::new(Requests::default());
+    let (mut chat, _) = resumable(
+        vec![returns.clone(), stall.clone()],
+        vec![probe.clone(), requests.clone()],
+        vec![
+            calls(&[
+                ("s", "stall"),
+                ("d1", "returns"),
+                ("d2", "returns"),
+                ("d3", "returns"),
+            ]),
+            text_turn("done"),
+        ],
+        4,
+    );
+    suspend(&mut chat).await;
+
+    let third = if deny {
+        ResumeDecision::deny("no")
+    } else {
+        ResumeDecision::answer(SECRET)
+    };
+    let stream = chat
+        .resume_stream(
+            decided(vec![
+                ("s", ResumeDecision::Approve),
+                ("d1", ResumeDecision::answer(SECRET)),
+                ("d2", ResumeDecision::answer(SECRET)),
+                ("d3", third),
+            ]),
+            abort.options(&token),
+        )
+        .await
+        .expect("starts");
+    let_go_after(stream, abort.at() + Duration::from_secs(1)).await;
+
+    assert_eq!(
+        call_states(&chat),
+        [
+            ("s".to_string(), answered(INTERRUPTED)),
+            ("d1".to_string(), answered(REDACTED)),
+            ("d2".to_string(), "deferred".to_string()),
+            ("d3".to_string(), "deferred".to_string()),
+        ]
+    );
+    assert!(!format!("{:?}", chat.suspension()).contains(SECRET));
+
+    let read = resume_and_read(
+        &mut chat,
+        &requests,
+        vec![
+            ("d2", ResumeDecision::answer(SECRET)),
+            ("d3", ResumeDecision::deny("no")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        texts(&read),
+        [
+            ("s", INTERRUPTED),
+            ("d1", REDACTED),
+            ("d2", REDACTED),
+            ("d3", "Tool denied: no")
+        ]
+    );
+    assert_eq!(stall.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(returns.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_does_not_keep_an_answer_whose_hook_never_ended_on_cancellation() {
+    dropped_with_an_answer_already_processed(Abort::Cancel, false).await;
+    dropped_with_an_answer_already_processed(Abort::Cancel, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_does_not_keep_an_answer_whose_hook_never_ended_on_timeout() {
+    dropped_with_an_answer_already_processed(Abort::Timeout, false).await;
+    dropped_with_an_answer_already_processed(Abort::Timeout, true).await;
 }
