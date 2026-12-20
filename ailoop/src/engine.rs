@@ -381,9 +381,9 @@ async fn run_finished_chunk(
 /// ([`close_after_hooks`]); the others get no tool hook (the tool never
 /// ran, or the abort stopped it). The hooks of the whole step share one
 /// deadline, [`CLOSE_DEADLINE`] from [`RunGuard::start_closing`], which
-/// the caller may have called already. The step's results are stored, the run's messages committed, and the
-/// abort hooks fired. Returns the chunks to yield, with `RunFinished`
-/// last.
+/// the caller may have called already. The step's results are stored,
+/// the run's messages committed, and the abort hooks fired. Returns the
+/// chunks to yield, with `RunFinished` last.
 async fn abort_step(
     guard: &RunGuard,
     step_id: &StepId,
