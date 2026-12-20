@@ -26,7 +26,31 @@ use serde_json::Value;
 /// Stream of engine chunks for one run.
 type EngineStream<'a, E> = BoxStream<'a, Result<StreamChunk, RunError<E>>>;
 
-type AbortFuture = Pin<Box<dyn Future<Output = AbortReason> + Send>>;
+/// Future that resolves with the run's [`AbortReason`]. Once resolved it
+/// keeps returning that same reason on every later poll, so the step after
+/// an abort can poll it again without a panic or a changed answer.
+enum AbortFuture {
+    Pending(Pin<Box<dyn Future<Output = AbortReason> + Send>>),
+    Resolved(AbortReason),
+}
+
+impl Future for AbortFuture {
+    type Output = AbortReason;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<AbortReason> {
+        let this = self.get_mut();
+        match this {
+            Self::Resolved(reason) => std::task::Poll::Ready(reason.clone()),
+            Self::Pending(fut) => match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(reason) => {
+                    *this = Self::Resolved(reason.clone());
+                    std::task::Poll::Ready(reason)
+                }
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            },
+        }
+    }
+}
 
 /// A run's timeout: the instant it elapses and the configured duration.
 type Deadline = Option<(tokio::time::Instant, Duration)>;
@@ -47,7 +71,7 @@ async fn run_timeout(deadline: Deadline) -> AbortReason {
 /// run's `deadline` passes or the [`CancellationToken`] is fired.
 /// Resolves to a never-completing future when neither is configured.
 fn build_abort_future(deadline: Deadline, cancellation: Option<CancellationToken>) -> AbortFuture {
-    Box::pin(async move {
+    AbortFuture::Pending(Box::pin(async move {
         let cancel_fut = async move {
             match cancellation {
                 Some(token) => {
@@ -65,7 +89,7 @@ fn build_abort_future(deadline: Deadline, cancellation: Option<CancellationToken
             reason = cancel_fut => reason,
             reason = timer_fut => reason,
         }
-    })
+    }))
 }
 
 /// Polls `fut` against the abort future. If the abort wins the race the
@@ -3473,5 +3497,45 @@ mod tests {
         }
         drop(stream);
         assert!(tool.token().is_cancelled());
+    }
+
+    /// Polling the abort future again after it resolved returns the same
+    /// reason: the step after an abort may poll it once more.
+    #[tokio::test]
+    async fn abort_future_repolls_cancelled() {
+        let token = CancellationToken::new();
+        let mut fut = build_abort_future(None, Some(token.clone()));
+        assert!((&mut fut).now_or_never().is_none());
+        token.cancel();
+        assert_eq!((&mut fut).await, AbortReason::Cancelled);
+        assert_eq!((&mut fut).await, AbortReason::Cancelled);
+        assert_eq!((&mut fut).now_or_never(), Some(AbortReason::Cancelled));
+    }
+
+    /// Resolved by cancellation, the deadline passing later changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn abort_future_stays_cancelled_after_deadline() {
+        let d = Duration::from_secs(5);
+        let token = CancellationToken::new();
+        let deadline = Some((tokio::time::Instant::now() + d, d));
+        let mut fut = build_abort_future(deadline, Some(token.clone()));
+        token.cancel();
+        assert_eq!((&mut fut).await, AbortReason::Cancelled);
+        tokio::time::advance(d * 2).await;
+        assert_eq!((&mut fut).await, AbortReason::Cancelled);
+    }
+
+    /// Resolved by timeout, firing the token later still yields `Timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn abort_future_stays_timeout_after_cancel() {
+        let d = Duration::from_secs(5);
+        let token = CancellationToken::new();
+        let deadline = Some((tokio::time::Instant::now() + d, d));
+        let mut fut = build_abort_future(deadline, Some(token.clone()));
+        assert_eq!((&mut fut).await, AbortReason::Timeout(d));
+        assert_eq!((&mut fut).await, AbortReason::Timeout(d));
+        token.cancel();
+        assert_eq!((&mut fut).await, AbortReason::Timeout(d));
+        assert_eq!((&mut fut).now_or_never(), Some(AbortReason::Timeout(d)));
     }
 }
