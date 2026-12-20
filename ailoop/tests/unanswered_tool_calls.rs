@@ -793,8 +793,8 @@ impl Route {
 /// `CancelPolicy::Await` tool named `name` (`"saves"` by default):
 /// signals `started` and cancels `cancel` as it starts when set, waits
 /// for its token unless `ignores_token`, then still works for `tail`
-/// before answering `"saved"` (or panicking, with `panics`). May run alongside other calls; on `Route::Task` it is
-/// backgroundable.
+/// before answering `"saved"` (or panicking, with `panics`). May run
+/// alongside other calls; on `Route::Task` it is backgroundable.
 struct Saves {
     name: &'static str,
     route: Route,
