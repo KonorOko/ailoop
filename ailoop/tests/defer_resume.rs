@@ -739,7 +739,7 @@ impl ChatMiddleware for CancelInAfter {
 
 /// An abort while a batch runs its `after` hooks still answers the
 /// batch's deferred call, so the step has a result for every call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn abort_in_after_hooks_answers_a_deferred_call_of_the_batch() {
     let token = tokio_util::sync::CancellationToken::new();
     let gate = Gate::deferring(&["delete"]);
