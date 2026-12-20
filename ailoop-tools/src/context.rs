@@ -172,7 +172,8 @@ impl ToolContext {
     ///
     /// The engine already wraps each tool call in a `select!` against
     /// the run-wide abort signal, so on cancellation the tool future
-    /// is dropped — that already cancels any in-flight async I/O
+    /// is dropped (unless the tool's `CancelPolicy` is `Await`, which
+    /// has the engine wait for it) — that already cancels any in-flight async I/O
     /// (reqwest, async DB drivers, etc.). Reach for this token only
     /// when drop-cancellation isn't enough:
     ///

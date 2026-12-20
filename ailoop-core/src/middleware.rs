@@ -50,6 +50,10 @@ use crate::RunConfig;
 ///   (arguments that are not a JSON object, or a tool that is not in
 ///   the run's active set) fires none of the tool hooks, only its
 ///   `ToolResult` chunk carrying the error sent back to the model.
+/// - **Aborted steps.** When an abort cuts the step short, the calls
+///   that already have a result still go through their `after` hooks, in
+///   the model's order, under one 2 second deadline for the whole step.
+///   See [`Self::on_after_tool_call_mut`].
 ///
 /// By default the engine runs the calls of a step one at a time, in the
 /// model's order. With [`crate::RunConfig::tool_concurrency`] above 1,
@@ -144,9 +148,19 @@ pub trait ChatMiddleware: Send + Sync {
     /// consistent close, unless the run fails ([`Self::on_run_error`])
     /// or its stream is dropped first ([`Self::on_run_dropped`]).
     /// `run.new_messages` covers everything the engine added to history
-    /// this run. When the run was aborted mid-step,
-    /// every `tool_use` in it still has its `tool_result`: completed
-    /// calls keep theirs, the rest get a synthesized error.
+    /// this run. When the run was aborted mid-step, every `tool_use` in
+    /// it still has its `tool_result`: completed calls keep theirs, as
+    /// do `CancelPolicy::Await` calls a cancelled run waited for, and
+    /// the rest get a synthesized error, which tells a call stopped
+    /// while it ran (`"the run was aborted (<reason>) while it ran; it
+    /// may have partly completed"`) from one that never started (`"Tool
+    /// not run: the run was aborted (<reason>)"`).
+    ///
+    /// The results an aborted step keeps go through their `after` hooks
+    /// first, for up to 2 seconds in total, so this hook can fire that
+    /// much later than the abort. A tool's output those hooks did not
+    /// finish transforming in time is replaced by an error; see
+    /// [`Self::on_after_tool_call_mut`].
     ///
     /// [`StreamChunk::RunFinished`]: crate::StreamChunk::RunFinished
     async fn on_run_finished(&self, run: &RunFinishedInfo<'_>) {}
@@ -285,6 +299,13 @@ pub trait ChatMiddleware: Send + Sync {
     /// result is yielded to the stream consumer or recorded in
     /// history. Read-only; for output rewriting use
     /// [`Self::on_after_tool_call_mut`].
+    ///
+    /// When the run aborts mid-step, this hook still fires once for each
+    /// call that already has a result, until the step's 2 second
+    /// deadline passes. From then on it does not fire, and one still
+    /// running is dropped, so an observer can miss a result that history
+    /// keeps. See [`Self::on_after_tool_call_mut`] for which calls that
+    /// covers.
     async fn on_after_tool_call(
         &self,
         call: &ToolCallInfo,
@@ -298,6 +319,65 @@ pub trait ChatMiddleware: Send + Sync {
     /// (PII scrubbing, truncation-with-marker) run as a phase ahead of
     /// observers. The mutated `result` is what the model sees on the
     /// next turn and what the engine emits in `StreamChunk::ToolResult`.
+    ///
+    /// # Aborted steps
+    ///
+    /// When an abort cuts a step short (cancellation, timeout, a
+    /// `Terminate` from a hook, or `max_iterations`), every call that
+    /// already has a result goes through the `after` hooks it would have
+    /// had without the abort, once each and in the model's order, before
+    /// the result reaches history and its `StreamChunk::ToolResult`:
+    ///
+    /// - a call that returned;
+    /// - a `CancelPolicy::Await` call the run's cancellation waited for;
+    /// - a call a `before` hook skipped;
+    /// - a call denied or answered on resume. One answered with
+    ///   [`crate::ResumeDecision::Answer`] counts even if its turn never
+    ///   came or the run aborted before the step;
+    /// - a call stopped by [`crate::RunControl::cancel_tool`] once its
+    ///   turn had come. The exception: if the run is cancelled before
+    ///   its batch ends, a `Race` call that `cancel_tool` stopped and
+    ///   that returned nothing yet gets the abort's text, with no
+    ///   `after` hooks and `cancelled` unset. A `CancelPolicy::Await`
+    ///   call is not an exception: it keeps what it returned, with its
+    ///   hooks and the mark;
+    /// - a call moved to the background, with its provisional result.
+    ///
+    /// The calls the abort itself answers (`"Tool not run: the run was
+    /// aborted (<reason>)"` and `"the run was aborted (<reason>) while
+    /// it ran; it may have partly completed"`) fire no `after` hooks,
+    /// and neither do those that have none without an abort (rejected,
+    /// or cancelled before their turn).
+    ///
+    /// If the abort lands inside an `after` hook, that hook carries on
+    /// from where it was: it is neither dropped nor run again. Tools see
+    /// the abort (`ToolContext::cancellation`) before the first `after`
+    /// hook of the closing step runs.
+    ///
+    /// All of this has one deadline of 2 seconds for the whole step, not
+    /// configurable, counted from when the step starts to close. When it
+    /// passes, the hook in progress is dropped and no other `after` hook
+    /// starts. A call that had not been through every middleware's
+    /// `on_after_tool_call_mut` by then is recorded as follows:
+    ///
+    /// - if its content came from the tool or from a
+    ///   [`crate::ResumeDecision::Answer`], it is replaced by an
+    ///   `is_error` result reading `"Tool result withheld: the run was
+    ///   aborted (<reason>) before its output was processed"`, so output
+    ///   a redaction did not finish with never reaches the model;
+    /// - if its content is a text the engine wrote (skipped, denied,
+    ///   cancelled, moved to the background), it keeps it.
+    ///
+    /// A call that had been through all of them keeps the transformed
+    /// content, even if some `on_after_tool_call` did not get to run.
+    ///
+    /// An aborted run can therefore take up to 2 seconds longer to
+    /// close. The deadline covers only these hooks: the chunk hooks, the
+    /// closing hooks and the `after` hooks of a step that is not aborted
+    /// have none. The time the chunk hooks of the step's results take
+    /// still counts against it.
+    ///
+    /// # Calls moved to the background
     ///
     /// For a call moved to the background
     /// (`RunControl::background_tool`) it runs twice: once on the
@@ -582,12 +662,13 @@ pub enum ToolDecision {
     /// and fires [`ChatMiddleware::on_run_finished`].
     ///
     /// Every call of the step still gets a `tool_result` in
-    /// `new_messages`, in the model's order: calls that already
-    /// completed keep their result, and this call and those that did
-    /// not run get an `is_error` result reading
-    /// `"Tool not run: the run was aborted (<reason>)"`, each also
-    /// emitted as a [`crate::StreamChunk::ToolResult`] (no tool hook
-    /// fires for them). Which calls completed follows the execution
+    /// `new_messages`, in the model's order: calls that already have a
+    /// result (completed, or skipped by a hook) keep it, after their
+    /// `after` hooks (see [`ChatMiddleware::on_after_tool_call_mut`]),
+    /// and this call and those that did not run get an `is_error` result
+    /// reading `"Tool not run: the run was aborted (<reason>)"`, each
+    /// also emitted as a [`crate::StreamChunk::ToolResult`] (no `after`
+    /// hook fires for them). Which calls completed follows the execution
     /// order, which is not guaranteed between calls of a step; see
     /// [Tool calls within a step](ChatMiddleware#tool-calls-within-a-step).
     Terminate {

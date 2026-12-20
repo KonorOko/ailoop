@@ -300,6 +300,7 @@ impl ChatMiddleware for JsonTracer {
                 step_id,
                 call_id,
                 content,
+                cancelled,
                 ..
             } => {
                 let mut p = serde_json::Map::new();
@@ -307,6 +308,7 @@ impl ChatMiddleware for JsonTracer {
                 p.insert("step_id".into(), json!(step_id.to_string()));
                 p.insert("call_id".into(), json!(call_id));
                 p.insert("outcome".into(), json!(tool_result_outcome(content)));
+                p.insert("cancelled".into(), json!(cancelled));
                 if self.verbose {
                     p.insert("body".into(), json!(tool_result_body(content)));
                 }
@@ -675,6 +677,39 @@ mod tests {
         assert_eq!(lines[0]["args"], args);
         assert_eq!(lines[1]["args"], args);
         assert_eq!(lines[1]["result"], json!("sunny"));
+    }
+
+    #[tokio::test]
+    async fn tool_result_line_carries_cancelled() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trace.ndjson");
+        let tracer = JsonTracer::new(&path).unwrap();
+        let run_id = RunId::new();
+        let step_id = StepId::new();
+        tracer
+            .on_chunk(&StreamChunk::tool_result(
+                run_id.clone(),
+                step_id.clone(),
+                "call_done",
+                ToolResultContent::text("ok"),
+            ))
+            .await;
+        tracer
+            .on_chunk(&StreamChunk::cancelled_tool_result(
+                run_id,
+                step_id,
+                "call_cancelled",
+                ToolResultContent::text("partial"),
+            ))
+            .await;
+
+        let lines = close_and_read(tracer, path);
+        assert_eq!(lines[0]["kind"], json!("tool_result"));
+        assert_eq!(lines[0]["call_id"], json!("call_done"));
+        assert_eq!(lines[0]["cancelled"], json!(false));
+        assert_eq!(lines[1]["kind"], json!("tool_result"));
+        assert_eq!(lines[1]["call_id"], json!("call_cancelled"));
+        assert_eq!(lines[1]["cancelled"], json!(true));
     }
 
     #[tokio::test]

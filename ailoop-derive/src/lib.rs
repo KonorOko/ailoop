@@ -20,6 +20,9 @@ struct MacroArgs {
     concurrency_safe: bool,
     /// `backgroundable` was written: sets `Tool::BACKGROUNDABLE`.
     backgroundable: bool,
+    /// `cancel_await` was written: sets `Tool::CANCEL_POLICY` to
+    /// `CancelPolicy::Await`.
+    cancel_await: bool,
 }
 
 /// Resolve the path to an item that lives in (or is re-exported by) one of the
@@ -50,6 +53,10 @@ fn resolve_item_path(candidate_crates: &[&str], item: &str) -> proc_macro2::Toke
 
 fn ailoop_tool_path() -> proc_macro2::TokenStream {
     resolve_item_path(&["ailoop", "ailoop-tools"], "Tool")
+}
+
+fn ailoop_cancel_policy_path() -> proc_macro2::TokenStream {
+    resolve_item_path(&["ailoop", "ailoop-tools"], "CancelPolicy")
 }
 
 fn ailoop_tool_context_path() -> proc_macro2::TokenStream {
@@ -174,6 +181,7 @@ impl Parse for MacroArgs {
         let mut tags = Vec::new();
         let mut concurrency_safe = false;
         let mut backgroundable = false;
+        let mut cancel_await = false;
 
         // If the input is empty, return default values
         if input.is_empty() {
@@ -185,6 +193,7 @@ impl Parse for MacroArgs {
                 tags,
                 concurrency_safe,
                 backgroundable,
+                cancel_await,
             });
         }
 
@@ -286,6 +295,9 @@ impl Parse for MacroArgs {
                 Meta::Path(path) if path.is_ident("backgroundable") => {
                     backgroundable = true;
                 }
+                Meta::Path(path) if path.is_ident("cancel_await") => {
+                    cancel_await = true;
+                }
                 Meta::Path(path) => {
                     let message = if let Some(ident) = path.get_ident() {
                         format!("unsupported top-level #[ailoop_tool] argument `{ident}`")
@@ -306,6 +318,7 @@ impl Parse for MacroArgs {
             tags,
             concurrency_safe,
             backgroundable,
+            cancel_await,
         })
     }
 }
@@ -638,6 +651,12 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let concurrency_safe = args.concurrency_safe;
     let backgroundable = args.backgroundable;
+    let cancel_policy_path = ailoop_cancel_policy_path();
+    let cancel_policy = if args.cancel_await {
+        quote! { #cancel_policy_path::Await }
+    } else {
+        quote! { #cancel_policy_path::Race }
+    };
     let tags_expr = if args.tags.is_empty() {
         quote! { ::std::vec::Vec::new() }
     } else {
@@ -689,6 +708,7 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
             const NAME: &'static str = #tool_name;
             const CONCURRENCY_SAFE: bool = #concurrency_safe;
             const BACKGROUNDABLE: bool = #backgroundable;
+            const CANCEL_POLICY: #cancel_policy_path = #cancel_policy;
 
             type Args = #params_struct_name;
             type Output = #output_type;

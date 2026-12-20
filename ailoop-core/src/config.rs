@@ -83,13 +83,28 @@ pub struct RunConfig {
     /// race against this deadline because they run under the engine's
     /// `select!`, so retry attempts are interruptible without the
     /// decorator knowing about cancellation.
+    ///
+    /// When it elapses mid-step, the run can take up to 2 seconds longer
+    /// to close, while the results the step keeps go through their
+    /// `after` hooks; see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`].
     pub timeout: Option<Duration>,
     /// External cancellation handle. Calling `cancel()` from another
     /// task aborts the in-flight run at the next await boundary, with
     /// the same persistence discipline as the timeout (partial
-    /// `tools_result` preserved, `on_run_finished` fired). Pass
+    /// `tools_result` preserved, `on_run_finished` fired). Running tool
+    /// calls with `CancelPolicy::Await` are waited for first and keep
+    /// what they return; the others are dropped. If
+    /// [`Self::timeout`] elapses during that wait, it wins: the calls
+    /// still running are dropped and the run ends on the timeout. Pass
     /// `parent.child_token()` if you want to cancel this run without
     /// affecting siblings sharing the parent.
+    ///
+    /// As with [`Self::timeout`], a run cancelled mid-step can take up
+    /// to 2 seconds longer to close (on top of that wait), while the
+    /// results the step keeps go through their `after` hooks. That
+    /// deadline needs the Tokio runtime's timers (`enable_time`), also
+    /// without a `timeout`.
     pub cancellation: Option<CancellationToken>,
     /// Handle for controlling the run from outside while it is in
     /// flight: messages queued on it are delivered between turns. See

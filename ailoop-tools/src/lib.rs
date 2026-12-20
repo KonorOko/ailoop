@@ -51,6 +51,6 @@ mod timeout;
 
 pub use context::{ProgressSink, ToolActivation, ToolActivationError, ToolContext, UsageSink};
 pub use errors::ToolRegistryError;
-pub use registry::{Tool, ToolDyn, ToolRegistry};
+pub use registry::{CancelPolicy, Tool, ToolDyn, ToolRegistry};
 pub use schema::ToolJsonType;
 pub use timeout::TimeoutTool;

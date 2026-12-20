@@ -6,7 +6,7 @@ use ailoop_core::{ToolDefinition, ToolResultContent};
 use async_trait::async_trait;
 
 use crate::context::ToolContext;
-use crate::registry::ToolDyn;
+use crate::registry::{CancelPolicy, ToolDyn};
 
 /// [`ToolDyn`] wrapper that caps a single tool invocation at
 /// `timeout`. When the inner future does not resolve in time the
@@ -64,6 +64,12 @@ impl<T: ToolDyn> ToolDyn for TimeoutTool<T> {
     /// when it started.
     fn backgroundable(&self) -> bool {
         self.inner.backgroundable()
+    }
+
+    /// Forwarded: the timeout itself never waits, it drops the inner
+    /// call whatever the policy.
+    fn cancel_policy(&self) -> CancelPolicy {
+        self.inner.cancel_policy()
     }
 
     async fn call(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolResultContent {
@@ -127,6 +133,9 @@ mod tests {
         fn backgroundable(&self) -> bool {
             true
         }
+        fn cancel_policy(&self) -> CancelPolicy {
+            CancelPolicy::Await
+        }
         async fn call(&self, _: serde_json::Value, _: &ToolContext) -> ToolResultContent {
             tokio::time::sleep(Duration::from_secs(60)).await;
             ToolResultContent::text("never")
@@ -161,6 +170,16 @@ mod tests {
     fn delegates_backgroundable() {
         assert!(TimeoutTool::new(SlowTool, Duration::from_millis(10)).backgroundable());
         assert!(!TimeoutTool::new(InstantTool, Duration::from_millis(10)).backgroundable());
+    }
+
+    /// The wrapper keeps the inner tool's cancel policy, so wrapping a
+    /// tool that asks to be awaited does not make the engine drop it.
+    #[test]
+    fn delegates_cancel_policy() {
+        let awaited = TimeoutTool::new(SlowTool, Duration::from_millis(10));
+        assert_eq!(awaited.cancel_policy(), CancelPolicy::Await);
+        let raced = TimeoutTool::new(InstantTool, Duration::from_millis(10));
+        assert_eq!(raced.cancel_policy(), CancelPolicy::Race);
     }
 
     /// A call that resolves inside the budget passes through untouched.

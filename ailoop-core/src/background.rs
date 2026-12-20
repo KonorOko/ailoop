@@ -128,11 +128,14 @@ pub struct BackgroundToolResult {
     /// `on_before_tool_call_mut` hooks).
     pub args: Value,
     /// What the tool returned, after the run's `on_after_tool_call_mut`
-    /// hooks (so a `Sanitize` applies). An error result when the call
-    /// was cancelled ([`Self::cancelled`]) or the tool panicked.
+    /// hooks (so a `Sanitize` applies). An error result when the tool
+    /// panicked, or when the call was cancelled ([`Self::cancelled`])
+    /// and the tool was not waited for.
     pub content: ToolResultContent,
-    /// The call was stopped by
-    /// [`crate::RunControl::cancel_background_tool`].
+    /// [`crate::RunControl::cancel_background_tool`] fired the call's
+    /// token before the tool returned. With `CancelPolicy::Await`,
+    /// [`Self::content`] is what the tool returned after that;
+    /// otherwise it is the cancellation error.
     pub cancelled: bool,
     /// Whether the run that moved the call took this result: it is
     /// then part of that run's messages, as an [`crate::Inbound`] whose

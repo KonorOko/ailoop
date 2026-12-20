@@ -153,11 +153,14 @@ pub struct RunOptions {
     /// setup, SSE chunks, tool execution, retry backoff inside
     /// `RetryingModel`). On expiry the
     /// run aborts with [`ailoop_core::FinishReason::Aborted`] —
-    /// **never** an `Err`.
+    /// **never** an `Err`. It can take up to 2 seconds longer to close,
+    /// while the results an aborted step keeps go through their `after`
+    /// hooks (see [`ChatMiddleware::on_after_tool_call_mut`]).
     pub timeout: Option<Duration>,
     /// External cancellation handle for this run. Calling `cancel()`
     /// from another task aborts the in-flight run at the next await
-    /// boundary with the same persistence discipline as `timeout`.
+    /// boundary with the same persistence discipline as `timeout`, and
+    /// the same up to 2 seconds longer to close.
     /// Pass `parent.child_token()` if you want to cancel one run
     /// without affecting siblings sharing the parent.
     pub cancellation: Option<CancellationToken>,
@@ -227,14 +230,16 @@ impl RunOptions {
     }
 
     /// Set the wall-clock deadline for this run. See
-    /// [`Self::timeout`] for semantics.
+    /// [`Self::timeout`] for semantics, including the up to 2 seconds
+    /// an aborted run can take to close.
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = Some(duration);
         self
     }
 
     /// Wire an external cancellation token for this run. See
-    /// [`Self::cancellation`] for semantics.
+    /// [`Self::cancellation`] for semantics, including the up to 2
+    /// seconds an aborted run can take to close.
     pub fn cancellation(mut self, token: CancellationToken) -> Self {
         self.cancellation = Some(token);
         self
@@ -437,7 +442,11 @@ where
     /// - every call of the step that got its result (it ran, was
     ///   denied, or went through its gates and ran) is
     ///   [`CallState::Answered`] with that result, as it came out of its
-    ///   `after` hooks;
+    ///   `after` hooks. Its [`StreamChunk::ToolResult`] may not have
+    ///   come out if the stream was dropped before delivering it (in a
+    ///   run that aborts, the step's chunks come out when its closing
+    ///   ends), and the next resume does not emit it: read the result
+    ///   from the suspension;
     /// - a call that was running when the run ended is `Answered` with an
     ///   error result saying it was interrupted and may have partly
     ///   completed;
@@ -450,9 +459,10 @@ where
     ///
     /// If the resumed run aborts (timeout, cancellation, `Terminate`),
     /// the step is closed instead: a call answered with
-    /// [`ResumeDecision::Answer`] gets its given result, the other calls
-    /// without a result are answered as not run, and the suspension is
-    /// gone.
+    /// [`ResumeDecision::Answer`] gets its given result, after its
+    /// `after` hooks (see [`ChatMiddleware::on_after_tool_call_mut`] for
+    /// their deadline), the other calls without a result are answered as
+    /// not run, and the suspension is gone.
     ///
     /// The resumed run is a run like any other, configured by `options`
     /// alone: per-run state starts afresh, so `max_iterations` and

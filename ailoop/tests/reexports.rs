@@ -22,6 +22,8 @@ fn reexports_compile() {
         ailoop::DEFAULT_MAX_ITERATIONS
     );
     assert_eq!(RunConfig::default().max_tokens, ailoop::DEFAULT_MAX_TOKENS);
+    assert_eq!(ailoop::CancelPolicy::default(), ailoop::CancelPolicy::Race);
+    assert_ne!(ailoop::CancelPolicy::Await, ailoop::CancelPolicy::Race);
 }
 
 /// The hook context structs are built from the facade alone, the way a

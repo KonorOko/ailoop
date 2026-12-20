@@ -133,9 +133,12 @@ pub enum ResumeDecision {
     /// or one computed elsewhere. The tool is never invoked, even if the
     /// call was cancelled before its turn came. If the resumed run
     /// aborts (timeout, cancellation, `Terminate`) before the call's
-    /// turn, the call still gets `content`, without its `after` hooks
-    /// (like every call an abort answers), instead of being answered as
-    /// not run: there is nothing to run, and the answer is not lost.
+    /// turn, or before the step, the call still gets `content`, after
+    /// its `after` hooks, instead of being answered as not run: there is
+    /// nothing to run, and the answer is not lost. Only if those hooks
+    /// do not finish transforming it within the 2 second deadline of an
+    /// aborted step is it replaced by an error; see
+    /// [`crate::ChatMiddleware::on_after_tool_call_mut`].
     Answer {
         /// The call's result.
         content: ToolResultContent,
