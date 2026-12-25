@@ -2456,19 +2456,33 @@ impl Drop for ReleaseOnDrop<'_> {
     }
 }
 
-/// The output of a call whose task the engine joined while not moved:
-/// `wrap` holds what the tool returned, a task that returned nothing
+/// The output of a call whose task the engine joined: `wrap` holds what
+/// the tool returned, a tool dropped before it returned (or a task that
+/// did not finish) is `Cancelled`, a task with nothing for the engine
 /// was moved, and a panic in the tool reaches the run.
 fn joined_output(
-    joined: Result<Option<ToolResultContent>, tokio::task::JoinError>,
+    joined: Result<TaskEnd, tokio::task::JoinError>,
     wrap: fn(Result<ToolResultContent, ToolRegistryError>) -> CallOutput,
 ) -> CallOutput {
     match joined {
-        Ok(Some(content)) => wrap(Ok(content)),
-        Ok(None) => CallOutput::Moved,
+        Ok(TaskEnd::Returned(content)) => wrap(Ok(content)),
+        Ok(TaskEnd::Cancelled) => CallOutput::Cancelled,
+        Ok(TaskEnd::Released) => CallOutput::Moved,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
         Err(_) => CallOutput::Cancelled,
     }
+}
+
+/// What the task of a backgroundable call leaves for the engine.
+enum TaskEnd {
+    /// What the tool returned.
+    Returned(ToolResultContent),
+    /// The call's token fired and the tool was dropped before it
+    /// returned.
+    Cancelled,
+    /// The call is no longer the engine's: it was moved, or the engine
+    /// gave up on it.
+    Released,
 }
 
 /// A call to a backgroundable tool, with what its task needs to deliver
@@ -2485,17 +2499,16 @@ struct BackgroundTask {
 }
 
 impl BackgroundTask {
-    /// Runs the tool, tracked under `key`. Returns its result when the
-    /// engine is waiting for it; once the call is moved, delivers the
-    /// result itself and returns `None`.
+    /// Runs the tool, tracked under `key`, and returns what is left for
+    /// the engine; once the call is moved, delivers the result itself.
     ///
     /// When its token fires before the tool returns, the call is
     /// cancelled: with `CancelPolicy::Await` the tool is still waited
-    /// for and its result kept, otherwise it is dropped and the result
-    /// is the [`EngineStop::CancelledInBackground`] one. Its hooks are
-    /// asked only for a moved call: the engine discards what an unmoved
-    /// one returns here.
-    async fn run(self, ctx: ToolContext, key: u64) -> Option<ToolResultContent> {
+    /// for and its result kept, otherwise it is dropped. A dropped tool
+    /// has no result: the engine answers an unmoved call, and only a
+    /// moved one is answered here, with the
+    /// [`EngineStop::CancelledInBackground`] result.
+    async fn run(self, ctx: ToolContext, key: u64) -> TaskEnd {
         let token = ctx.cancellation().clone();
         let awaits = matches!(self.tool.cancel_policy(), CancelPolicy::Await);
         let (output, cancelled) = {
@@ -2527,11 +2540,7 @@ impl BackgroundTask {
                 if let Some(panic) = panic {
                     std::panic::resume_unwind(panic);
                 }
-                Some(
-                    content.unwrap_or_else(|| {
-                        default_stopped_result(&EngineStop::CancelledInBackground)
-                    }),
-                )
+                content.map_or(TaskEnd::Cancelled, TaskEnd::Returned)
             }
             BackgroundEnd::Moved => {
                 let content = content.unwrap_or_else(|| {
@@ -2539,9 +2548,9 @@ impl BackgroundTask {
                         .result(&self.call.name, &EngineStop::CancelledInBackground)
                 });
                 self.deliver(content, cancelled).await;
-                None
+                TaskEnd::Released
             }
-            _ => None,
+            _ => TaskEnd::Released,
         }
     }
 

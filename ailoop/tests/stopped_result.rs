@@ -795,18 +795,98 @@ async fn cancelled_in_background_goes_through_the_after_hooks() {
 }
 
 #[tokio::test]
-async fn backgroundable_call_cancelling_its_own_token_asks_nothing() {
-    let rig = Rig::new(Level::Tool);
-    let mut probe = rig.tool("probe", Does::CancelItself);
-    probe.backgroundable = true;
-    let mw = mw(&rig, vec![]);
-    let (config, _delivered) = background(&rig, &mw);
-    let calls = [("t1", "probe")];
-    let chunks = collect(&calls, &registry([&Arc::new(probe)]), config).await;
+async fn call_cancelling_its_own_token_is_answered_as_cancelled() {
+    for backgroundable in [false, true] {
+        for level in LEVELS {
+            let rig = Rig::new(level);
+            let mut probe = rig.tool("probe", Does::CancelItself);
+            probe.backgroundable = backgroundable;
+            let mw = mw(&rig, vec![]);
+            let (config, _delivered) = background(&rig, &mw);
+            let calls = [("t1", "probe")];
+            let chunks = collect(&calls, &registry([&Arc::new(probe)]), config).await;
 
-    let fixed = ToolResultContent::error(IN_BACKGROUND);
-    assert_eq!(chunk_of(&chunks, "t1"), (&edited(fixed), false));
-    assert!(rig.asked().is_empty());
+            let own = rig.expected("probe", WHILE_RUNNING);
+            assert_eq!(chunk_of(&chunks, "t1"), (&edited(own), true), "{level:?}");
+            assert_eq!(
+                rig.asked(),
+                rig.questions(&[("probe", EngineStop::CancelledWhileRunning)])
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_cancelled_after_a_call_cancelled_its_own_token_answers_it_as_aborted() {
+    for backgroundable in [false, true] {
+        let rig = Rig::new(Level::Tool);
+        let mut probe = rig.tool("probe", Does::CancelItself);
+        (probe.safe, probe.backgroundable) = (true, backgroundable);
+        let mut hang = rig.tool("hang", Does::Hang);
+        hang.safe = true;
+        let hang = Arc::new(hang);
+        let mw = mw(&rig, vec![]);
+        let cancellation = CancellationToken::new();
+        let mut config = rig.config(&mw);
+        config.cancellation = Some(cancellation.clone());
+        config.tool_concurrency = 2;
+        let started = hang.clone();
+        tokio::spawn(async move {
+            started.started.notified().await;
+            tokio::time::sleep(TIMEOUT).await;
+            cancellation.cancel();
+        });
+        let calls = [("t1", "probe"), ("t2", "hang")];
+        let chunks = collect(&calls, &registry([&Arc::new(probe), &hang]), config).await;
+
+        let reason = AbortReason::Cancelled;
+        let expected = [
+            rig.expected("probe", &aborted_while_running(&reason)),
+            rig.expected("hang", &aborted_while_running(&reason)),
+        ];
+        assert_eq!(
+            committed(&chunks),
+            results(&[("t1", &expected[0]), ("t2", &expected[1])]),
+            "{backgroundable}"
+        );
+        assert!(mw.seen().is_empty());
+        assert_eq!(
+            rig.asked(),
+            rig.questions(&[
+                ("probe", EngineStop::AbortedWhileRunning(reason.clone())),
+                ("hang", EngineStop::AbortedWhileRunning(reason)),
+            ])
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_call_whose_after_hook_stalls_keeps_its_stop_text() {
+    for backgroundable in [false, true] {
+        for level in LEVELS {
+            let rig = Rig::new(level);
+            let mut probe = rig.tool("probe", Does::Hang);
+            probe.backgroundable = backgroundable;
+            let probe = Arc::new(probe);
+            rig.cancel_when_started(&probe, "t1");
+            let mw = Arc::new(Mw {
+                stalls: true,
+                ..Mw::default()
+            });
+            let mut config = rig.config(&mw);
+            config.timeout = Some(TIMEOUT);
+            let calls = [("t1", "probe")];
+            let chunks = collect(&calls, &registry([&probe]), config).await;
+
+            let own = rig.expected("probe", WHILE_RUNNING);
+            assert_eq!(chunk_of(&chunks, "t1"), (&own, true), "{level:?}");
+            assert_eq!(committed(&chunks), results(&[("t1", &own)]));
+            assert_eq!(
+                rig.asked(),
+                rig.questions(&[("probe", EngineStop::CancelledWhileRunning)])
+            );
+        }
+    }
 }
 
 #[tokio::test]
