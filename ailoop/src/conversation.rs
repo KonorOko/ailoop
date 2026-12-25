@@ -17,15 +17,13 @@ use std::{
 };
 
 use crate::{
-    engine::{ContextOptions, ResumeLedger, run_with_history},
+    engine::{ContextOptions, ResumeLedger, StoppedResultFn, StoppedResults, run_with_history},
     errors::{BuildError, EngineError, RunError},
     middleware::{
         ApprovalCallback, ApprovalMiddleware, ApprovalRequest, RequestDefaults,
         RequestDefaultsMiddleware, SystemPromptMiddleware, ToolPromptGroup, wrap_callback,
     },
 };
-
-type StoppedResultFn = dyn Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync;
 
 /// Default token budget the internal [`History`] is configured
 /// with when [`ConversationBuilder::history`] is **not** called.
@@ -370,19 +368,29 @@ where
     }
 
     /// Close the suspended step without running anything: every call
-    /// that has no result yet (deferred or waiting) gets an error result
-    /// reading `"Tool not run: <reason>"`, the step's results are
-    /// appended to the history as one user message, and the suspension
-    /// is cleared. No model call is made; the next run starts as usual.
+    /// that has no result yet (deferred or waiting) gets an error
+    /// result, the step's results are appended to the history as one
+    /// user message, and the suspension is cleared. No model call is
+    /// made; the next run starts as usual.
+    ///
+    /// By default that error result reads `"Tool not run: <reason>"`.
+    /// [`ToolDyn::stopped_result`](ailoop_tools::ToolDyn::stopped_result)
+    /// or [`ConversationBuilder::stopped_result`] change it; they
+    /// receive [`EngineStop::AbandonedSuspension`] with `reason`. No
+    /// `after` tool hook sees these results.
     pub fn abandon_suspension(&mut self, reason: &str) -> Result<(), ResumeError> {
         let suspension = self.suspension.take().ok_or(ResumeError::NotSuspended)?;
+        let stopped = self.stopped_results();
+        let why = EngineStop::AbandonedSuspension {
+            reason: reason.to_string(),
+        };
         let blocks = suspension
             .calls
             .into_iter()
             .map(|call| {
                 let content = match call.state {
                     CallState::Answered { content } => content,
-                    _ => ToolResultContent::error(format!("Tool not run: {reason}")),
+                    _ => stopped.result(&call.name, &why),
                 };
                 UserBlock::tool_result(call.call_id, content)
             })
@@ -697,6 +705,12 @@ where
         Ok(self.start_run(Some(msg), options, None))
     }
 
+    /// The texts for the calls of a suspended step that the engine does
+    /// not run or finish, from this conversation's tools and fallback.
+    fn stopped_results(&self) -> StoppedResults {
+        StoppedResults::new(self.tools.catalog_arc(), self.stopped_result.clone())
+    }
+
     /// Start a run: from `kickoff` (added to the history here; the
     /// engine runs the pre-run compaction), or resuming the suspension
     /// in `resume`.
@@ -725,7 +739,9 @@ where
         // A resumed run takes the suspension; the stream puts it back if
         // the run fails or is dropped, since the history is rolled back.
         let restore = resume.as_ref().map(|r| r.suspension.clone());
-        let ledger = resume.as_ref().map(|_| ResumeLedger::default());
+        let resumed = resume
+            .as_ref()
+            .map(|_| (ResumeLedger::default(), self.stopped_results()));
         config.resume = resume;
         self.suspension = None;
         if let Some(n) = options.max_iterations.or(self.max_iterations) {
@@ -743,14 +759,14 @@ where
             self.context_options,
             M::Error::is_context_overflow,
             options.usage_parent,
-            ledger.clone(),
+            resumed.as_ref().map(|(ledger, _)| ledger.clone()),
         );
 
         RunStream {
             inner,
             suspension: &mut self.suspension,
             restore,
-            ledger,
+            resumed,
             pending: None,
             done: false,
         }
@@ -1559,11 +1575,13 @@ pub struct RunStream<'a, M: CompletionModel> {
     inner: BoxStream<'a, Result<StreamChunk, RunError<M::Error>>>,
     /// The conversation's suspension slot, committed together with the
     /// history: set from `RunSuspended` when the run finishes, put back
-    /// to `restore` when it fails or is dropped, updated by `ledger`.
+    /// to `restore` when it fails or is dropped, updated by the ledger
+    /// in `resumed`.
     suspension: &'a mut Option<Suspension>,
     restore: Option<Suspension>,
-    /// For a resumed run, what became of the resumed step's calls.
-    ledger: Option<ResumeLedger>,
+    /// For a resumed run, what became of the resumed step's calls and
+    /// the texts for the ones it cut off.
+    resumed: Option<(ResumeLedger, StoppedResults)>,
     pending: Option<Suspension>,
     done: bool,
 }
@@ -1603,8 +1621,8 @@ impl<M: CompletionModel> RunStream<'_, M> {
     /// repeat it.
     fn restored(&mut self) -> Option<Suspension> {
         let suspension = self.restore.take()?;
-        Some(match &self.ledger {
-            Some(ledger) => ledger.apply(suspension),
+        Some(match &self.resumed {
+            Some((ledger, stopped)) => ledger.apply(suspension, stopped),
             None => suspension,
         })
     }
@@ -2807,5 +2825,87 @@ mod tests {
             }
             other => panic!("expected User, got {other:?}"),
         }
+    }
+
+    struct DeferEveryCall;
+
+    #[async_trait::async_trait]
+    impl ChatMiddleware for DeferEveryCall {
+        async fn on_before_tool_call(&self, _: &ToolCallInfo, _: &Value) -> ToolDecision {
+            ToolDecision::Defer {
+                reason: "ask".into(),
+            }
+        }
+    }
+
+    /// Through the public API a resumed run cannot end in `Err` while a
+    /// call of its step is still running, so the stream and its ledger
+    /// are built by hand.
+    #[tokio::test]
+    async fn failed_resume_asks_for_the_text_of_the_call_in_flight() {
+        use ailoop_core::testing::{ScriptedError, ScriptedModel};
+
+        let call = vec![
+            StreamChunk::ToolCallStarted {
+                call_id: "t1".into(),
+                name: "probe".into(),
+            },
+            StreamChunk::ToolCallFinished {
+                call_id: "t1".into(),
+                name: "probe".into(),
+                args: json!({}),
+            },
+            StreamChunk::TurnFinished {
+                reason: ailoop_core::FinishReason::ToolUse,
+                usage: ailoop_core::Usage::default(),
+                service_tier: None,
+                model: None,
+            },
+        ];
+        let mut chat = Conversation::builder(ScriptedModel::new([call]))
+            .tool_dyn(Arc::new(FakeTool {
+                name: "probe",
+                tags: vec![],
+            }))
+            .middleware(Arc::new(DeferEveryCall))
+            .stopped_result(|tool, why| Some(ToolResultContent::text(format!("{tool}: {why:?}"))))
+            .build()
+            .expect("build");
+        chat.run("hi").await.expect("suspends");
+
+        let ledger = ResumeLedger::default();
+        ledger.started("t1");
+        let stopped = chat.stopped_results();
+        let restore = chat.suspension.take();
+        let failure = RunError::new(
+            EngineError::Model(ScriptedError("model down".into())),
+            ailoop_core::Usage::default(),
+            Vec::new(),
+        );
+        let mut stream: RunStream<'_, ScriptedModel> = RunStream {
+            inner: futures::stream::iter([Err(failure)]).boxed(),
+            suspension: &mut chat.suspension,
+            restore,
+            resumed: Some((ledger, stopped)),
+            pending: None,
+            done: false,
+        };
+        assert!(stream.next().await.expect("one item").is_err());
+        drop(stream);
+
+        chat.resume([]).await.expect("resumes");
+
+        let results: Vec<_> = chat
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter(|block| matches!(block, UserBlock::ToolResult { .. }))
+            .collect();
+        let own = ToolResultContent::error("probe: InterruptedOnResume");
+        assert_eq!(results, [&UserBlock::tool_result("t1", own)]);
     }
 }
