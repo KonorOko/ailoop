@@ -16,6 +16,8 @@ decoupled from any single vendor.
 - Conversation history with automatic context management
 - Provider-agnostic: implement two traits to support a new provider
 - Middleware hooks for observation, cancellation, and request transformation
+- Your own text, per tool or per conversation, for the tool calls the engine
+  cuts off or does not run
 - MCP-compatible: register tools discovered from any [Model Context
   Protocol][mcp-spec] server via the `ailoop-mcp` adapter
 

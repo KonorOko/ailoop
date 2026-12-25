@@ -292,8 +292,9 @@ impl RunControl {
     /// What the model sees depends on when the cancel lands:
     ///
     /// - Before the call's turn comes, the tool is never invoked and no
-    ///   tool hook fires for it; its result reads
-    ///   `"Tool not run: cancelled by the caller"`.
+    ///   tool hook fires for it; its result reads, by default,
+    ///   `"Tool not run: cancelled by the caller"`
+    ///   ([`crate::EngineStop::CancelledBeforeRun`]).
     /// - While its `on_before_tool_call*` hooks run (an approval being
     ///   asked, say), those hooks are not interrupted. If they let the
     ///   call through, the tool is not invoked and gets the same
@@ -304,9 +305,11 @@ impl RunControl {
     ///   (see `ToolDyn::cancel_policy` in `ailoop-tools`), its
     ///   [`CancellationToken`] fires and the engine drops the tool
     ///   future, so the call stops even if the tool ignores the token.
-    ///   The result reads `"Tool cancelled by the caller while running;
-    ///   it may have partly completed"`: the tool may already have had
-    ///   its effect. The `after` hooks fire with that result.
+    ///   The result reads, by default, `"Tool cancelled by the caller
+    ///   while running; it may have partly completed"`
+    ///   ([`crate::EngineStop::CancelledWhileRunning`]): the tool may
+    ///   already have had its effect. The `after` hooks fire with that
+    ///   result.
     /// - While the tool runs, with `CancelPolicy::Await`, its
     ///   [`CancellationToken`] fires and the engine waits for the tool
     ///   to return, then records what it returned as the call's result.
@@ -315,6 +318,9 @@ impl RunControl {
     ///   The run's timeout still drops it; if the run is cancelled
     ///   meanwhile, the engine keeps waiting and the `after` hooks still
     ///   fire with what the tool returned.
+    ///
+    /// The tool's `stopped_result` or [`crate::RunConfig::stopped_result`]
+    /// can replace the two default texts.
     ///
     /// If the run aborts, the `after` hooks above share the 2 second
     /// deadline of an aborted step; see
@@ -441,8 +447,11 @@ impl RunControl {
     /// [`Self::background_tool`]: its token fires. With the default
     /// `CancelPolicy::Race` (see `ToolDyn::cancel_policy` in
     /// `ailoop-tools`), its future is dropped, so it stops even if the
-    /// tool ignores the token, and its result becomes an error saying
-    /// it was cancelled and may have partly completed. With
+    /// tool ignores the token, and its result becomes an error that by
+    /// default says it was cancelled and may have partly completed (the
+    /// tool's `stopped_result` or [`crate::RunConfig::stopped_result`]
+    /// can replace that text, for
+    /// [`crate::EngineStop::CancelledInBackground`]). With
     /// `CancelPolicy::Await`, the tool is left to return, and its
     /// result is what it returned. Either way the result has
     /// [`BackgroundToolResult::cancelled`] set and is delivered like

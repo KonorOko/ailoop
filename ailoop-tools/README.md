@@ -23,8 +23,9 @@ façade re-exports rather than depending on this crate directly.
 `CancelPolicy` says what the engine does with a running call when that
 call is cancelled. A tool reports it through `ToolDyn::cancel_policy`;
 a typed `Tool` sets `const CANCEL_POLICY`, and `#[ailoop_tool]` sets it
-with the `cancel_await` flag, next to `concurrency_safe` and
-`backgroundable`:
+with the `cancel_await` flag, next to `concurrency_safe`,
+`backgroundable` and `stopped_result = path` (see
+[Stop texts](#stop-texts)):
 
 ```rust
 use ailoop::{ToolContext, ailoop_tool};
@@ -38,8 +39,8 @@ async fn migrate(target: String, ctx: &ToolContext) -> String {
 ```
 
 - `Race` (the default): the engine drops the call without waiting for
-  it, and the model reads an engine error saying the call was stopped
-  while it ran and may have partly completed.
+  it, and the model reads an error that by default says the call was
+  stopped while it ran and may have partly completed.
 - `Await`: the engine fires the call's token (`ctx.cancellation()`),
   waits for the tool to return, and records what it returned as the
   call's result, so the model reads what the tool actually did.
@@ -63,6 +64,31 @@ waits: it drops an `Await` call like a `Race` one.
 A dropped run stream cannot wait for anything: dropping it drops every
 call still running, whatever its policy. A tool whose work must never
 be left half done has to spawn its own task for that work.
+
+## Stop texts
+
+When the engine cuts off a call or does not run it, it answers the call
+itself. What the model reads then is the first of these that is set:
+
+1. The tool's text: `ToolDyn::stopped_result`, the same method on a typed
+   `Tool`, or `#[ailoop_tool(stopped_result = path)]`.
+2. The conversation's: `ConversationBuilder::stopped_result`, or
+   `RunConfig::stopped_result` when calling `run_chat` directly. It also
+   receives the tool's name.
+3. The engine's default text.
+
+The first two receive an `EngineStop`, which says why the call was
+stopped, and return `Option<ToolResultContent>`: `None` passes to the next
+one. Whatever they return is recorded with `is_error: true`.
+
+They are not called when the engine waits for a `CancelPolicy::Await` call
+and records what it returned: that tool writes its own result. They are
+called for an `Await` call the engine does not run, or drops because the
+run timed out.
+
+They may run inside a `Drop` (dropping a resumed run), so they must not
+block or panic. `TimeoutTool` forwards the `stopped_result` of the tool it
+wraps.
 
 See the [workspace README](https://github.com/KonorOko/ailoop) for
 the big picture.

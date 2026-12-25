@@ -459,8 +459,11 @@ where
     ///   ends), and the next resume does not emit it: read the result
     ///   from the suspension;
     /// - a call that was running when the run ended is `Answered` with an
-    ///   error result saying it was interrupted and may have partly
-    ///   completed;
+    ///   error result that by default says it was interrupted and may
+    ///   have partly completed
+    ///   ([`ToolDyn::stopped_result`](ailoop_tools::ToolDyn::stopped_result)
+    ///   or [`ConversationBuilder::stopped_result`] can replace that text,
+    ///   for [`EngineStop::InterruptedOnResume`]);
     /// - a call that never started keeps its state: a deferred one still
     ///   needs a decision, a waiting one takes its gates again.
     ///

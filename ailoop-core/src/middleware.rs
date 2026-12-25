@@ -151,10 +151,14 @@ pub trait ChatMiddleware: Send + Sync {
     /// this run. When the run was aborted mid-step, every `tool_use` in
     /// it still has its `tool_result`: completed calls keep theirs, as
     /// do `CancelPolicy::Await` calls a cancelled run waited for, and
-    /// the rest get a synthesized error, which tells a call stopped
-    /// while it ran (`"the run was aborted (<reason>) while it ran; it
-    /// may have partly completed"`) from one that never started (`"Tool
-    /// not run: the run was aborted (<reason>)"`).
+    /// the rest get a synthesized error. By default its text tells a
+    /// call stopped while it ran (`"the run was aborted (<reason>) while
+    /// it ran; it may have partly completed"`) from one that never
+    /// started (`"Tool not run: the run was aborted (<reason>)"`). Do not
+    /// match on those texts to tell the two apart: the tool's
+    /// `stopped_result` or [`crate::RunConfig::stopped_result`] can
+    /// replace them with any other. Those functions do receive which case
+    /// it is, as a [`crate::EngineStop`].
     ///
     /// The results an aborted step keeps go through their `after` hooks
     /// first, for up to 2 seconds in total, so this hook can fire that
@@ -343,11 +347,14 @@ pub trait ChatMiddleware: Send + Sync {
     ///   hooks and the mark;
     /// - a call moved to the background, with its provisional result.
     ///
-    /// The calls the abort itself answers (`"Tool not run: the run was
-    /// aborted (<reason>)"` and `"the run was aborted (<reason>) while
-    /// it ran; it may have partly completed"`) fire no `after` hooks,
-    /// and neither do those that have none without an abort (rejected,
-    /// or cancelled before their turn).
+    /// The calls the abort itself answers ([`crate::EngineStop::NotRun`],
+    /// by default `"Tool not run: the run was aborted (<reason>)"`, and
+    /// [`crate::EngineStop::AbortedWhileRunning`], by default `"the run
+    /// was aborted (<reason>) while it ran; it may have partly
+    /// completed"`) fire no `after` hooks, not even when the tool's
+    /// `stopped_result` or [`crate::RunConfig::stopped_result`] replaces
+    /// the text, and neither do those that have none without an abort
+    /// (rejected, or cancelled before their turn).
     ///
     /// If the abort lands inside an `after` hook, that hook carries on
     /// from where it was: it is neither dropped nor run again. Tools see
@@ -362,11 +369,15 @@ pub trait ChatMiddleware: Send + Sync {
     ///
     /// - if its content came from the tool or from a
     ///   [`crate::ResumeDecision::Answer`], it is replaced by an
-    ///   `is_error` result reading `"Tool result withheld: the run was
-    ///   aborted (<reason>) before its output was processed"`, so output
-    ///   a redaction did not finish with never reaches the model;
+    ///   `is_error` result, so output a redaction did not finish with
+    ///   never reaches the model. By default it reads `"Tool result
+    ///   withheld: the run was aborted (<reason>) before its output was
+    ///   processed"`; the tool's `stopped_result` or
+    ///   [`crate::RunConfig::stopped_result`] can replace that text, for
+    ///   [`crate::EngineStop::ResultWithheld`];
     /// - if its content is a text the engine wrote (skipped, denied,
-    ///   cancelled, moved to the background), it keeps it.
+    ///   cancelled, moved to the background) or a `stopped_result` that
+    ///   replaced it, it keeps it.
     ///
     /// A call that had been through all of them keeps the transformed
     /// content, even if some `on_after_tool_call` did not get to run.
@@ -666,8 +677,10 @@ pub enum ToolDecision {
     /// result (completed, or skipped by a hook) keep it, after their
     /// `after` hooks (see [`ChatMiddleware::on_after_tool_call_mut`]),
     /// and this call and those that did not run get an `is_error` result
-    /// reading `"Tool not run: the run was aborted (<reason>)"`, each
-    /// also emitted as a [`crate::StreamChunk::ToolResult`] (no `after`
+    /// (by default `"Tool not run: the run was aborted (<reason>)"`; the
+    /// tool's `stopped_result` or [`crate::RunConfig::stopped_result`]
+    /// can replace it, for [`crate::EngineStop::NotRun`]), each also
+    /// emitted as a [`crate::StreamChunk::ToolResult`] (no `after`
     /// hook fires for them). Which calls completed follows the execution
     /// order, which is not guaranteed between calls of a step; see
     /// [Tool calls within a step](ChatMiddleware#tool-calls-within-a-step).
