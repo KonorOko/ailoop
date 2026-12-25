@@ -12,6 +12,42 @@ These macros are re-exported from the `ailoop` façade, so most
 application code does not need a direct dependency on
 `ailoop-derive`.
 
+## `#[ailoop_tool]` arguments
+
+- `description = "..."`: what the model reads about the tool.
+- `name = "..."`: the tool's name, when it is not the function's.
+- `params(arg = "...")`: a description for each parameter.
+- `required(arg, ...)`: the parameters the model must send. By default,
+  every one that is not an `Option`.
+- `tags(...)`: the tool's `ToolTag`s.
+- `concurrency_safe`, `backgroundable`, `cancel_await`: flags that set
+  the matching constants of the `Tool` trait.
+- `stopped_result = path`: a function that says what the model reads
+  when the engine cuts off a call to the tool or does not run it. `path`
+  names a `fn(&EngineStop) -> Option<ToolResultContent>`; the macro
+  implements `Tool::stopped_result` with it. `None` falls back to the
+  conversation's text or, without one, to the engine's.
+
+```rust
+use ailoop::{EngineStop, ToolResultContent, ailoop_tool};
+
+fn deploy_stopped(why: &EngineStop) -> Option<ToolResultContent> {
+    match why {
+        EngineStop::CancelledWhileRunning => Some(ToolResultContent::text(
+            "The deploy was cancelled halfway. Check its status before retrying.",
+        )),
+        _ => None,
+    }
+}
+
+#[ailoop_tool(description = "Deploy a service", stopped_result = deploy_stopped)]
+async fn deploy(service: String) -> String {
+    format!("{service} deployed")
+}
+```
+
+See the `ailoop-tools` README for when the engine asks for that text.
+
 See the [workspace README](https://github.com/KonorOko/ailoop) for
 the big picture.
 

@@ -94,7 +94,10 @@ pub enum CallState {
     /// Already has its result: it ran (and went through its `after`
     /// hooks), was answered without running, or, in a suspension put
     /// back after a failed or dropped resume, was interrupted while it
-    /// ran (an error result saying it may have partly completed).
+    /// ran (an error result that by default says it may have partly
+    /// completed; the tool's `stopped_result` or
+    /// [`crate::RunConfig::stopped_result`] can replace that text, for
+    /// [`crate::EngineStop::InterruptedOnResume`]).
     /// Resuming keeps the result and never runs it again.
     Answered {
         /// The recorded result.
