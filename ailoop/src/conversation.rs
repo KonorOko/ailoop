@@ -1,7 +1,7 @@
 use ailoop_core::{
     AssistantBlock, BackgroundConfig, CallState, CancellationToken, ChatMiddleware, ChatRequest,
-    CompletionModel, FinishReason, Message, ProviderError, ReasoningEffort, Resume, ResumeDecision,
-    ResumeError, RunConfig, RunControl, RunId, StreamChunk, Suspension, ToolChoice,
+    CompletionModel, EngineStop, FinishReason, Message, ProviderError, ReasoningEffort, Resume,
+    ResumeDecision, ResumeError, RunConfig, RunControl, RunId, StreamChunk, Suspension, ToolChoice,
     ToolResultContent, ToolTag, Usage, UserBlock,
 };
 use ailoop_history::{ConversationSnapshot, History, HistoryBuilder};
@@ -24,6 +24,8 @@ use crate::{
         RequestDefaultsMiddleware, SystemPromptMiddleware, ToolPromptGroup, wrap_callback,
     },
 };
+
+type StoppedResultFn = dyn Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync;
 
 /// Default token budget the internal [`History`] is configured
 /// with when [`ConversationBuilder::history`] is **not** called.
@@ -82,6 +84,7 @@ pub struct Conversation<M: CompletionModel> {
     tool_concurrency: usize,
     background: BackgroundConfig,
     context_options: ContextOptions,
+    stopped_result: Option<Arc<StoppedResultFn>>,
     /// The suspended run, while there is one: the history ends on its
     /// step's tool calls.
     suspension: Option<Suspension>,
@@ -718,6 +721,7 @@ where
             .background
             .unwrap_or_else(|| self.background.clone());
         config.tool_concurrency = self.tool_concurrency;
+        config.stopped_result = self.stopped_result.clone();
         // A resumed run takes the suspension; the stream puts it back if
         // the run fails or is dropped, since the history is rolled back.
         let restore = resume.as_ref().map(|r| r.suspension.clone());
@@ -794,6 +798,7 @@ pub struct ConversationBuilder<M: CompletionModel> {
     tool_concurrency: usize,
     background: BackgroundConfig,
     context_options: ContextOptions,
+    stopped_result: Option<Arc<StoppedResultFn>>,
     errors: Vec<BuildError>,
 }
 
@@ -828,6 +833,7 @@ impl<M: CompletionModel> ConversationBuilder<M> {
                 compact_between_iterations: false,
                 recover_from_overflow: true,
             },
+            stopped_result: None,
             errors: vec![],
         }
     }
@@ -1319,6 +1325,48 @@ impl<M: CompletionModel> ConversationBuilder<M> {
         self
     }
 
+    /// Set the conversation's fallback text for a tool call that the
+    /// engine cut off or did not run. `f` receives the name of the tool
+    /// and the [`EngineStop`] saying why, and returns what the model
+    /// reads as the result. It fills [`RunConfig::stopped_result`] of
+    /// every run, resumed ones included. Calling this again replaces
+    /// the previous `f`.
+    ///
+    /// The tool's own
+    /// [`ToolDyn::stopped_result`](ailoop_tools::ToolDyn::stopped_result)
+    /// wins; this is the fallback for when it returns `None`. When both
+    /// return `None`, the engine's own text stands. For a call whose
+    /// name is not in the tool catalog, only `f` is asked. The engine
+    /// records the returned content with `is_error: true`.
+    ///
+    /// `f` may run inside a `Drop` (dropping a resumed run), so it must
+    /// not block or panic.
+    ///
+    /// ```
+    /// use ailoop::{CompletionModel, ConversationBuilder, EngineStop, ToolResultContent};
+    ///
+    /// fn in_spanish<M: CompletionModel>(builder: ConversationBuilder<M>) -> ConversationBuilder<M> {
+    ///     builder.stopped_result(|tool, why| {
+    ///         let text = match why {
+    ///             EngineStop::CancelledBeforeRun => format!("{tool} se canceló sin ejecutarse."),
+    ///             EngineStop::CancelledWhileRunning => {
+    ///                 format!("{tool} se canceló a media ejecución.")
+    ///             }
+    ///             EngineStop::NotRun(_) => format!("{tool} no se ejecutó."),
+    ///             _ => return None,
+    ///         };
+    ///         Some(ToolResultContent::text(text))
+    ///     })
+    /// }
+    /// ```
+    pub fn stopped_result(
+        mut self,
+        f: impl Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync + 'static,
+    ) -> Self {
+        self.stopped_result = Some(Arc::new(f));
+        self
+    }
+
     /// Default handling of tool calls moved to the background with
     /// [`RunControl::background_tool`] for every run: the provisional
     /// result a moved call gets and the callback its real result goes
@@ -1487,6 +1535,7 @@ impl<M: CompletionModel> ConversationBuilder<M> {
             tool_concurrency: self.tool_concurrency,
             background: self.background,
             context_options: self.context_options,
+            stopped_result: self.stopped_result,
             suspension: self.seeded_suspension,
         })
     }
@@ -2496,6 +2545,59 @@ mod tests {
             .expect("run should succeed");
 
         assert_eq!(*captured.lock().unwrap(), Some(42));
+    }
+
+    /// Spy that calls the `RunConfig::stopped_result` a run starts
+    /// with for a `probe` tool, if it has one.
+    struct StoppedResultSpy {
+        captured: Arc<Mutex<Option<Option<ToolResultContent>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatMiddleware for StoppedResultSpy {
+        async fn on_run_started(&self, run: &RunStartInfo<'_>) -> ailoop_core::HookAction {
+            *self.captured.lock().unwrap() = run
+                .config
+                .stopped_result
+                .as_ref()
+                .map(|f| f("probe", &EngineStop::CancelledBeforeRun));
+            ailoop_core::HookAction::Continue
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_stopped_result_reaches_run_config() {
+        let captured = Arc::new(Mutex::new(None));
+        let mut chat = Conversation::builder(one_turn_model())
+            .stopped_result(|_, _| Some(ToolResultContent::text("replaced")))
+            .stopped_result(|tool, why| Some(ToolResultContent::text(format!("{tool}: {why:?}"))))
+            .middleware(Arc::new(StoppedResultSpy {
+                captured: captured.clone(),
+            }))
+            .build()
+            .expect("builder should succeed");
+
+        chat.run("hi").await.expect("run should succeed");
+
+        assert_eq!(
+            *captured.lock().unwrap(),
+            Some(Some(ToolResultContent::text("probe: CancelledBeforeRun")))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_config_has_no_stopped_result_unless_the_builder_sets_one() {
+        let captured = Arc::new(Mutex::new(Some(None)));
+        let mut chat = Conversation::builder(one_turn_model())
+            .middleware(Arc::new(StoppedResultSpy {
+                captured: captured.clone(),
+            }))
+            .build()
+            .expect("builder should succeed");
+
+        chat.run("hi").await.expect("run should succeed");
+
+        assert_eq!(*captured.lock().unwrap(), None);
     }
 
     /// A token pre-cancelled before `stream_with_options` is awaited
