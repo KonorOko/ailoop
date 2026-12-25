@@ -39,6 +39,7 @@ mod background;
 mod boxed;
 mod config;
 mod control;
+mod engine_stop;
 mod ids;
 mod message;
 mod middleware;
@@ -56,6 +57,7 @@ pub use background::{BackgroundConfig, BackgroundToolResult};
 pub use boxed::{BoxedError, BoxedModel};
 pub use config::{DEFAULT_MAX_ITERATIONS, DEFAULT_MAX_TOKENS, RunConfig};
 pub use control::{BackgroundEnd, Drained, Inbound, RunControl};
+pub use engine_stop::EngineStop;
 pub use ids::{RunId, StepId};
 pub use message::{
     AssistantBlock, CacheControl, Message, Source, SystemBlock, SystemPrompt, ToolResultBlock,
