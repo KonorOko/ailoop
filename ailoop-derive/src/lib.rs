@@ -1,10 +1,10 @@
 use convert_case::{Case, Casing};
 use proc_macro::TokenStream;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use std::{collections::HashMap, ops::Deref};
 use syn::{
-    Expr, ExprLit, GenericArgument, Ident, Lit, Meta, PathArguments, ReturnType, Token, Type,
-    parse::Parse, parse_macro_input, punctuated::Punctuated,
+    Expr, ExprLit, ExprPath, GenericArgument, Ident, Lit, Meta, PathArguments, ReturnType, Token,
+    Type, parse::Parse, parse_macro_input, punctuated::Punctuated, spanned::Spanned,
 };
 
 struct MacroArgs {
@@ -23,6 +23,9 @@ struct MacroArgs {
     /// `cancel_await` was written: sets `Tool::CANCEL_POLICY` to
     /// `CancelPolicy::Await`.
     cancel_await: bool,
+    /// `stopped_result = path` was written: the function that
+    /// `Tool::stopped_result` calls.
+    stopped_result: Option<ExprPath>,
 }
 
 /// Resolve the path to an item that lives in (or is re-exported by) one of the
@@ -65,6 +68,14 @@ fn ailoop_tool_context_path() -> proc_macro2::TokenStream {
 
 fn ailoop_tool_definition_path() -> proc_macro2::TokenStream {
     resolve_item_path(&["ailoop", "ailoop-core"], "ToolDefinition")
+}
+
+fn ailoop_engine_stop_path() -> proc_macro2::TokenStream {
+    resolve_item_path(&["ailoop", "ailoop-core"], "EngineStop")
+}
+
+fn ailoop_tool_result_content_path() -> proc_macro2::TokenStream {
+    resolve_item_path(&["ailoop", "ailoop-core"], "ToolResultContent")
 }
 
 fn ailoop_tool_tag_path() -> proc_macro2::TokenStream {
@@ -139,6 +150,16 @@ fn parse_string_literal(expr: &Expr, field_name: &str) -> syn::Result<String> {
     }
 }
 
+fn parse_function_path(expr: Expr) -> syn::Result<ExprPath> {
+    match expr {
+        Expr::Path(path) => Ok(path),
+        other => Err(syn::Error::new_spanned(
+            other,
+            "`stopped_result` must be a path to a function",
+        )),
+    }
+}
+
 fn validate_explicit_tool_name(name: &str, expr: &Expr) -> syn::Result<()> {
     if name.is_empty() || name.len() > 64 {
         return Err(syn::Error::new_spanned(
@@ -182,6 +203,7 @@ impl Parse for MacroArgs {
         let mut concurrency_safe = false;
         let mut backgroundable = false;
         let mut cancel_await = false;
+        let mut stopped_result = None;
 
         // If the input is empty, return default values
         if input.is_empty() {
@@ -194,6 +216,7 @@ impl Parse for MacroArgs {
                 concurrency_safe,
                 backgroundable,
                 cancel_await,
+                stopped_result,
             });
         }
 
@@ -217,6 +240,9 @@ impl Parse for MacroArgs {
                         }
                         "description" => {
                             description = Some(parse_string_literal(&nv.value, "description")?);
+                        }
+                        "stopped_result" => {
+                            stopped_result = Some(parse_function_path(nv.value)?);
                         }
                         _ => {
                             return Err(syn::Error::new_spanned(
@@ -319,6 +345,7 @@ impl Parse for MacroArgs {
             concurrency_safe,
             backgroundable,
             cancel_await,
+            stopped_result,
         })
     }
 }
@@ -668,6 +695,21 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { ::std::vec![#(#tag_paths),*] }
     };
 
+    let stopped_result_method = args.stopped_result.map(|path| {
+        let engine_stop_path = ailoop_engine_stop_path();
+        let content_path = ailoop_tool_result_content_path();
+        let why = format_ident!("__why");
+        let call = quote_spanned! {path.span()=> #path(#why) };
+        quote! {
+            fn stopped_result(
+                &self,
+                #why: &#engine_stop_path,
+            ) -> ::core::option::Option<#content_path> {
+                #call
+            }
+        }
+    });
+
     // Build the per-parameter property objects at runtime. Each `json_type`
     // expression evaluates to a `serde_json::Value`; we splice the
     // description in as an extra key. Per-parameter Values are inserted
@@ -740,6 +782,8 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
             ) -> impl ::core::future::Future<Output = ::core::result::Result<Self::Output, Self::Error>> + Send {
                 async move { #call_body }
             }
+
+            #stopped_result_method
         }
 
         #vis static #static_name: #struct_name = #struct_name;
@@ -802,4 +846,22 @@ pub fn derive_tool_json_type(input: TokenStream) -> TokenStream {
     };
 
     TokenStream::from(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_result_rejects_a_value_that_is_not_a_path() {
+        for value in ["\"texts::stopped\"", "stopped()", "|_| None", "1"] {
+            let error = syn::parse_str::<MacroArgs>(&format!("stopped_result = {value}"))
+                .err()
+                .expect(value);
+            assert_eq!(
+                error.to_string(),
+                "`stopped_result` must be a path to a function"
+            );
+        }
+    }
 }
