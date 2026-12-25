@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ailoop_core::{ToolDefinition, ToolResultContent, ToolTag};
+use ailoop_core::{EngineStop, ToolDefinition, ToolResultContent, ToolTag};
 use indexmap::{IndexMap, IndexSet};
 use serde::Serialize;
 
@@ -98,6 +98,11 @@ pub trait Tool: Send + Sync + Sized {
         args: Self::Args,
         ctx: &ToolContext,
     ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send;
+
+    /// See [`ToolDyn::stopped_result`]. Defaults to `None`.
+    fn stopped_result(&self, _why: &EngineStop) -> Option<ToolResultContent> {
+        None
+    }
 }
 
 /// Object-safe sibling of [`Tool`] used wherever the registry needs
@@ -163,6 +168,21 @@ pub trait ToolDyn: Send + Sync {
     fn cancel_policy(&self) -> CancelPolicy {
         CancelPolicy::Race
     }
+
+    /// What the model reads as the result of a call to this tool that
+    /// the engine cut off or did not run, `why` saying which. `None`,
+    /// the default, falls back to the conversation's text or, without
+    /// one, to the engine's.
+    ///
+    /// The engine records the returned content with `is_error: true`.
+    ///
+    /// With [`CancelPolicy::Await`], when the engine waits for the call
+    /// and records what it returns, this is not called.
+    ///
+    /// It may run inside a `Drop`, so it must not block or panic.
+    fn stopped_result(&self, _why: &EngineStop) -> Option<ToolResultContent> {
+        None
+    }
 }
 
 /// What the engine does with a running tool call when that call is
@@ -210,6 +230,10 @@ impl<T: Tool> ToolDyn for T {
 
     fn cancel_policy(&self) -> CancelPolicy {
         T::CANCEL_POLICY
+    }
+
+    fn stopped_result(&self, why: &EngineStop) -> Option<ToolResultContent> {
+        T::stopped_result(self, why)
     }
 
     fn tool_definition(&self) -> ToolDefinition {
@@ -486,6 +510,47 @@ mod tests {
 
             ToolDefinition::new(Self::NAME, "read file from path", parameters, vec![])
         }
+    }
+
+    struct Explains;
+
+    impl Tool for Explains {
+        const NAME: &'static str = "explains";
+
+        type Args = ReadFileArgs;
+        type Error = std::io::Error;
+        type Output = String;
+
+        async fn call(
+            &self,
+            args: Self::Args,
+            _ctx: &ToolContext,
+        ) -> Result<Self::Output, Self::Error> {
+            Ok(args.path)
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(Self::NAME, "explains", serde_json::json!({}), vec![])
+        }
+
+        fn stopped_result(&self, why: &EngineStop) -> Option<ToolResultContent> {
+            Some(ToolResultContent::text(format!("{why:?}")))
+        }
+    }
+
+    /// A typed tool's stopped-call text reaches the engine through the
+    /// `dyn ToolDyn` it dispatches to; a tool that defines none gives
+    /// `None`.
+    #[test]
+    fn typed_tool_stopped_result_through_dyn() {
+        let why = EngineStop::CancelledBeforeRun;
+        let explains: Arc<dyn ToolDyn> = Arc::new(Explains);
+        assert_eq!(
+            explains.stopped_result(&why),
+            Some(ToolResultContent::text(format!("{why:?}")))
+        );
+        let silent: Arc<dyn ToolDyn> = Arc::new(ReadFile);
+        assert_eq!(silent.stopped_result(&why), None);
     }
 
     #[test]
