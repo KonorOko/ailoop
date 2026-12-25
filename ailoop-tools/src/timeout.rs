@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ailoop_core::{ToolDefinition, ToolResultContent};
+use ailoop_core::{EngineStop, ToolDefinition, ToolResultContent};
 use async_trait::async_trait;
 
 use crate::context::ToolContext;
@@ -72,6 +72,12 @@ impl<T: ToolDyn> ToolDyn for TimeoutTool<T> {
         self.inner.cancel_policy()
     }
 
+    /// Forwarded to the inner tool. The wrapper's own timeout is not an
+    /// [`EngineStop`].
+    fn stopped_result(&self, why: &EngineStop) -> Option<ToolResultContent> {
+        self.inner.stopped_result(why)
+    }
+
     async fn call(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolResultContent {
         match tokio::time::timeout(self.timeout, self.inner.call(args, ctx)).await {
             Ok(content) => content,
@@ -87,7 +93,7 @@ impl<T: ToolDyn> ToolDyn for TimeoutTool<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ailoop_core::ToolTag;
+    use ailoop_core::{AbortReason, ToolTag};
     use serde_json::json;
 
     struct InstantTool;
@@ -136,6 +142,9 @@ mod tests {
         fn cancel_policy(&self) -> CancelPolicy {
             CancelPolicy::Await
         }
+        fn stopped_result(&self, why: &EngineStop) -> Option<ToolResultContent> {
+            Some(ToolResultContent::text(format!("{why:?}")))
+        }
         async fn call(&self, _: serde_json::Value, _: &ToolContext) -> ToolResultContent {
             tokio::time::sleep(Duration::from_secs(60)).await;
             ToolResultContent::text("never")
@@ -180,6 +189,20 @@ mod tests {
         assert_eq!(awaited.cancel_policy(), CancelPolicy::Await);
         let raced = TimeoutTool::new(InstantTool, Duration::from_millis(10));
         assert_eq!(raced.cancel_policy(), CancelPolicy::Race);
+    }
+
+    /// The wrapper asks the inner tool for its stopped-call text with
+    /// the reason it was given, so wrapping does not lose it.
+    #[test]
+    fn delegates_stopped_result() {
+        let why = EngineStop::NotRun(AbortReason::Cancelled);
+        let wrapped = TimeoutTool::new(SlowTool, Duration::from_millis(10));
+        assert_eq!(
+            wrapped.stopped_result(&why),
+            Some(ToolResultContent::text(format!("{why:?}")))
+        );
+        let silent = TimeoutTool::new(InstantTool, Duration::from_millis(10));
+        assert_eq!(silent.stopped_result(&why), None);
     }
 
     /// A call that resolves inside the budget passes through untouched.
