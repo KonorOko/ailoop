@@ -20,6 +20,7 @@ ailoop-prompts.workspace = true
 ailoop-derive.workspace = true
 
 futures.workspace = true
+indexmap.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 async-stream.workspace = true
