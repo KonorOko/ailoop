@@ -49,6 +49,14 @@ and this project adheres to
 - Cancelling the run is no longer taken for `RunControl::cancel_tool`
   when it lands at the end of a call's `before` hooks: the call gets the
   abort text and its `ToolResult` has `cancelled = false`.
+- A `backgroundable` tool that cancels its own token
+  (`ToolContext::cancellation`) without having been moved to the
+  background is now recorded as cancelled while it ran: the model reads
+  the `EngineStop::CancelledWhileRunning` text (by default `Tool cancelled
+  by the caller while running; it may have partly completed`) and its
+  `StreamChunk::ToolResult` has `cancelled: true`. Before, it read
+  `Background tool call cancelled by the caller; it may have partly
+  completed`, with `cancelled` unset.
 
 ### Added
 
@@ -92,6 +100,28 @@ and this project adheres to
   `#[non_exhaustive]`.
 - `JsonTracer` writes `cancelled` (always present, like on
   `background_tool_finished`) to every `tool_result` line.
+- What the model reads when the engine cuts off a tool call or does not
+  run it can be changed, per tool and per conversation. `EngineStop`, in
+  `ailoop-core` and re-exported from `ailoop`, says why the call was
+  stopped: `CancelledBeforeRun`, `CancelledWhileRunning`,
+  `NotRun(AbortReason)`, `AbortedWhileRunning(AbortReason)`,
+  `ResultWithheld(AbortReason)`, `InterruptedOnResume`,
+  `CancelledInBackground` and `AbandonedSuspension { reason }`. It is
+  `#[non_exhaustive]`. The text comes from the first of these that gives
+  one:
+  1. The tool: `ToolDyn::stopped_result`, `Tool::stopped_result` (which
+     the blanket impl forwards) or `#[ailoop_tool(stopped_result =
+     path)]`, with a `fn(&EngineStop) -> Option<ToolResultContent>`.
+     `TimeoutTool` forwards the one of the tool it wraps.
+  2. The conversation: `ConversationBuilder::stopped_result`, or
+     `RunConfig::stopped_result` without a `Conversation`. It also
+     receives the tool's name.
+  3. The engine's text, unchanged, when both return `None` (the default).
+
+  The result is always recorded with `is_error: true`. Neither is called
+  when the engine waits for a `CancelPolicy::Await` call and records what
+  it returned. Both may run inside a `Drop`, so they must not block or
+  panic. See the `ailoop-tools` README.
 
 ### Changed (BREAKING)
 

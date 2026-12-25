@@ -87,7 +87,7 @@ pub use ailoop_core::{
     AbortReason, AssistantBlock, BackgroundConfig, BackgroundToolResult, BoxedError, BoxedModel,
     CacheControl, CallState, CancellationToken, Capability, CharTokenizer, ChatMiddleware,
     ChatRequest, CompletionClient, CompletionModel, ContinueDecision, DEFAULT_MAX_ITERATIONS,
-    DEFAULT_MAX_TOKENS, FinishReason, HookAction, Inbound, Message, ProviderError,
+    DEFAULT_MAX_TOKENS, EngineStop, FinishReason, HookAction, Inbound, Message, ProviderError,
     ProviderErrorKind, ReasoningEffort, Resume, ResumeDecision, ResumeError, RetryClassification,
     RetryConfig, Retryable, RetryingModel, RunConfig, RunControl, RunErrorInfo, RunFinishedInfo,
     RunId, RunStartInfo, Source, StepId, StepInfo, StreamChunk, SuspendedCall, Suspension,

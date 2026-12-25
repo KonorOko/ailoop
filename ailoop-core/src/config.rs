@@ -7,10 +7,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::background::BackgroundConfig;
 use crate::control::RunControl;
+use crate::engine_stop::EngineStop;
 use crate::ids::RunId;
-use crate::message::SystemPrompt;
+use crate::message::{SystemPrompt, ToolResultContent};
 use crate::middleware::ChatMiddleware;
 use crate::suspension::Resume;
+
+type StoppedResultFn = dyn Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync;
 
 /// Default for [`RunConfig::max_iterations`]: the number of provider
 /// turns a run may take before the engine aborts it with
@@ -145,6 +148,23 @@ pub struct RunConfig {
     /// engine fills it from the suspension). For correlation: a resumed
     /// run has its own [`RunId`].
     pub resumed_from: Option<RunId>,
+    /// Fallback text for a tool call that the engine cut off or did not
+    /// run. It receives the name of the tool and the [`EngineStop`]
+    /// saying why, and returns what the model reads as the result.
+    ///
+    /// The tool's own `ToolDyn::stopped_result` wins; this is the
+    /// fallback for when it returns `None`. When both return `None`,
+    /// the engine's own text stands. For a call whose name is not in
+    /// the tool catalog, only this one is asked. The engine records the
+    /// returned content with `is_error: true`.
+    ///
+    /// [`EngineStop::InterruptedOnResume`] and
+    /// [`EngineStop::AbandonedSuspension`] only come from the `ailoop`
+    /// crate's `Conversation`.
+    ///
+    /// It may run inside a `Drop` (dropping a resumed run), so it must
+    /// not block or panic. `None`, the default, sets no fallback.
+    pub stopped_result: Option<Arc<StoppedResultFn>>,
 }
 
 impl Default for RunConfig {
@@ -162,12 +182,14 @@ impl Default for RunConfig {
             tool_concurrency: 1,
             resume: None,
             resumed_from: None,
+            stopped_result: None,
         }
     }
 }
 
 impl std::fmt::Debug for RunConfig {
-    /// Middlewares are trait objects, so only their count is shown.
+    /// Middlewares are trait objects, so only their count is shown; for
+    /// [`RunConfig::stopped_result`], only whether it is set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunConfig")
             .field("system_prompt", &self.system_prompt)
@@ -182,6 +204,7 @@ impl std::fmt::Debug for RunConfig {
             .field("tool_concurrency", &self.tool_concurrency)
             .field("resume", &self.resume)
             .field("resumed_from", &self.resumed_from)
+            .field("stopped_result", &self.stopped_result.is_some())
             .finish()
     }
 }
@@ -210,6 +233,15 @@ mod tests {
     #[test]
     fn run_config_default_max_iterations_is_25() {
         assert_eq!(RunConfig::default().max_iterations, 25);
+    }
+
+    #[test]
+    fn run_config_debug_shows_only_whether_stopped_result_is_set() {
+        let mut config = RunConfig::default();
+        assert!(format!("{config:?}").contains("stopped_result: false"));
+
+        config.stopped_result = Some(Arc::new(|_, _| None));
+        assert!(format!("{config:?}").contains("stopped_result: true"));
     }
 
     #[test]
