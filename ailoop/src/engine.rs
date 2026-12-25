@@ -738,7 +738,8 @@ fn denied_result(reason: &str) -> ToolResultContent {
     ToolResultContent::error(format!("Tool denied: {reason}"))
 }
 
-type StoppedResultFn = dyn Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync;
+pub(crate) type StoppedResultFn =
+    dyn Fn(&str, &EngineStop) -> Option<ToolResultContent> + Send + Sync;
 
 /// What the model reads for a call the engine cut off or did not run:
 /// the tool's own [`ToolDyn::stopped_result`], else the run's
@@ -852,7 +853,7 @@ impl ResumeLedger {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn started(&self, call_id: &str) {
+    pub(crate) fn started(&self, call_id: &str) {
         self.lock()
             .entry(call_id.to_string())
             .or_insert(LedgerEntry::Started);
@@ -865,22 +866,28 @@ impl ResumeLedger {
 
     /// `suspension` with every call that has a result, or was running,
     /// marked [`CallState::Answered`]; the others keep their state.
-    pub(crate) fn apply(&self, mut suspension: Suspension) -> Suspension {
-        let entries = self.lock();
-        for call in &mut suspension.calls {
-            match entries.get(&call.call_id) {
-                Some(LedgerEntry::Answered(content)) => {
-                    call.state = CallState::Answered {
-                        content: content.clone(),
-                    };
+    /// `stopped` is asked about the running ones with the ledger
+    /// unlocked.
+    pub(crate) fn apply(&self, mut suspension: Suspension, stopped: &StoppedResults) -> Suspension {
+        let mut interrupted = Vec::new();
+        {
+            let entries = self.lock();
+            for call in &mut suspension.calls {
+                match entries.get(&call.call_id) {
+                    Some(LedgerEntry::Answered(content)) => {
+                        call.state = CallState::Answered {
+                            content: content.clone(),
+                        };
+                    }
+                    Some(LedgerEntry::Started) => interrupted.push(call),
+                    None => {}
                 }
-                Some(LedgerEntry::Started) => {
-                    call.state = CallState::Answered {
-                        content: default_stopped_result(&EngineStop::InterruptedOnResume),
-                    };
-                }
-                None => {}
             }
+        }
+        for call in interrupted {
+            call.state = CallState::Answered {
+                content: stopped.result(&call.name, &EngineStop::InterruptedOnResume),
+            };
         }
         suspension
     }
@@ -2890,6 +2897,29 @@ mod tests {
         async fn call(&self, _: serde_json::Value, _ctx: &ToolContext) -> ToolResultContent {
             ToolResultContent::text("sunny")
         }
+    }
+
+    /// A `stopped_result` hook may use the ledger it is asked from.
+    #[test]
+    fn resume_ledger_asks_for_the_text_unlocked() {
+        let ledger = ResumeLedger::default();
+        ledger.started("t1");
+        let hooked = ledger.clone();
+        let stopped = StoppedResults::new(
+            Arc::default(),
+            Some(Arc::new(move |_, _| {
+                assert!(hooked.0.try_lock().is_ok(), "asked with the ledger locked");
+                hooked.started("t2");
+                Some(ToolResultContent::text("own"))
+            })),
+        );
+        let call = SuspendedCall::new("t1", "gone", json!({}), CallState::Waiting);
+        let suspension = Suspension::new(RunId::default(), StepId::new(), vec![call]);
+
+        let applied = ledger.apply(suspension, &stopped);
+
+        let content = ToolResultContent::error("own");
+        assert_eq!(applied.calls[0].state, CallState::Answered { content });
     }
 
     /// The built-in middlewares keep per-run state keyed by `RunId`.

@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use ailoop::{
     AbortReason, BackgroundConfig, BackgroundToolResult, CallState, CancelPolicy,
-    CancellationToken, ChatMiddleware, Conversation, EngineStop, FinishReason, Message, Resume,
-    ResumeDecision, RunConfig, RunControl, StreamChunk, Suspension, ToolCallInfo, ToolDecision,
-    ToolDefinition, ToolResultBlock, ToolResultContent, Usage, UserBlock, advanced::run_chat,
+    CancellationToken, ChatMiddleware, Conversation, ConversationBuilder, EngineStop, FinishReason,
+    Message, Resume, ResumeDecision, RunConfig, RunControl, RunOptions, StreamChunk, Suspension,
+    ToolCallInfo, ToolDecision, ToolDefinition, ToolResultBlock, ToolResultContent, Usage,
+    UserBlock, advanced::run_chat,
 };
 use ailoop_core::testing::ScriptedModel;
 use ailoop_tools::{ToolContext, ToolDyn, ToolRegistry};
@@ -28,6 +29,8 @@ const WHILE_RUNNING: &str =
     "Tool cancelled by the caller while running; it may have partly completed";
 const IN_BACKGROUND: &str =
     "Background tool call cancelled by the caller; it may have partly completed";
+const INTERRUPTED: &str = "Tool interrupted while running: the resumed run ended before it \
+                           finished; it may have partly completed";
 
 fn not_run(reason: &AbortReason) -> String {
     format!("Tool not run: the run was aborted ({reason})")
@@ -927,4 +930,190 @@ async fn conversation_fallback_reaches_the_history() {
         rig.asked(),
         rig.questions(&[("probe", EngineStop::NotRun(reason))])
     );
+}
+
+/// A conversation suspended on `t2`, the deferred call to `probe`: `t1`
+/// already has its result and `t3` waits for its turn.
+async fn suspended_chat(rig: &Rig, probe: &Arc<Probe>) -> (Conversation<ScriptedModel>, Arc<Mw>) {
+    let mw = mw(rig, vec![("t2", Gate::Defer)]);
+    let calls = [("t1", "first"), ("t2", "probe"), ("t3", "later")];
+    let mut chat = Conversation::builder(model(&calls))
+        .tool_dyn(Arc::new(rig.tool("first", Does::Return)))
+        .tool_dyn(probe.clone())
+        .tool_dyn(Arc::new(rig.tool("later", Does::Return)))
+        .middleware(mw.clone())
+        .stopped_result(rig.fallback())
+        .build()
+        .expect("build");
+    chat.run("hi").await.expect("suspends");
+    assert!(rig.asked().is_empty());
+    (chat, mw)
+}
+
+/// What `first` and `later` return, before and after [`Mw`]'s hook.
+fn finished() -> (ToolResultContent, ToolResultContent) {
+    let raw = ToolResultContent::text("finished");
+    (raw.clone(), edited(raw))
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_resume_asks_about_the_call_in_flight_only() {
+    for level in LEVELS {
+        for awaits in [false, true] {
+            let rig = Rig::new(level);
+            let mut probe = rig.tool("probe", Does::Hang);
+            probe.awaits = awaits;
+            let probe = Arc::new(probe);
+            let (mut chat, mw) = suspended_chat(&rig, &probe).await;
+
+            let approve = [("t2".into(), ResumeDecision::Approve)];
+            let mut stream = chat
+                .resume_stream(approve, RunOptions::new())
+                .await
+                .expect("starts");
+            loop {
+                tokio::select! {
+                    biased;
+                    () = probe.started.notified() => break,
+                    chunk = stream.next() => {
+                        chunk.expect("the call starts").expect("no error");
+                    }
+                }
+            }
+            assert!(rig.asked().is_empty());
+            drop(stream);
+
+            let own = rig.expected("probe", INTERRUPTED);
+            let (raw, first) = finished();
+            let states: Vec<_> = chat
+                .suspension()
+                .expect("put back")
+                .calls
+                .iter()
+                .map(|call| call.state.clone())
+                .collect();
+            assert_eq!(
+                states,
+                [
+                    CallState::Answered {
+                        content: first.clone()
+                    },
+                    CallState::Answered {
+                        content: own.clone()
+                    },
+                    CallState::Waiting,
+                ],
+                "{level:?}, awaits: {awaits}"
+            );
+            let questions = rig.questions(&[("probe", EngineStop::InterruptedOnResume)]);
+            assert_eq!(rig.asked(), questions);
+            assert_eq!(mw.seen(), results(&[("t1", &raw)]));
+
+            tokio::time::timeout(TIMEOUT, chat.resume([]))
+                .await
+                .expect("the interrupted call does not run again")
+                .expect("resumes");
+            assert_eq!(
+                tool_results(chat.messages()),
+                results(&[("t1", &first), ("t2", &own), ("t3", &first)])
+            );
+            assert_eq!(rig.asked(), questions);
+        }
+    }
+}
+
+#[tokio::test]
+async fn resume_aborted_before_its_step_skips_the_after_hooks() {
+    for level in LEVELS {
+        let rig = Rig::new(level);
+        let probe = Arc::new(rig.tool("probe", Does::Return));
+        let (mut chat, mw) = suspended_chat(&rig, &probe).await;
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let outcome = chat
+            .resume_with_options(
+                [("t2".into(), ResumeDecision::Approve)],
+                RunOptions::new().cancellation(cancellation),
+            )
+            .await
+            .expect("an abort is not an error");
+
+        let reason = AbortReason::Cancelled;
+        let engine = not_run(&reason);
+        let (raw, first) = finished();
+        let own = rig.expected("probe", &engine);
+        let later = rig.expected("later", &engine);
+        assert_eq!(
+            tool_results(&outcome.new_messages),
+            results(&[("t1", &first), ("t2", &own), ("t3", &later)]),
+            "{level:?}"
+        );
+        let why = EngineStop::NotRun(reason);
+        assert_eq!(
+            rig.asked(),
+            rig.questions(&[("probe", why.clone()), ("later", why)])
+        );
+        assert_eq!(mw.seen(), results(&[("t1", &raw)]));
+    }
+}
+
+#[tokio::test]
+async fn abandoned_suspension_asks_about_the_calls_with_no_result() {
+    let reason = " the user said \"no\"\n";
+    for level in LEVELS {
+        let rig = Rig::new(level);
+        let probe = Arc::new(rig.tool("probe", Does::Return));
+        let (mut chat, mw) = suspended_chat(&rig, &probe).await;
+
+        chat.abandon_suspension(reason).expect("abandons");
+
+        let engine = format!("Tool not run: {reason}");
+        let (raw, first) = finished();
+        let own = rig.expected("probe", &engine);
+        let later = rig.expected("later", &engine);
+        assert_eq!(
+            tool_results(chat.messages()),
+            results(&[("t1", &first), ("t2", &own), ("t3", &later)]),
+            "{level:?}"
+        );
+        let why = EngineStop::AbandonedSuspension {
+            reason: reason.into(),
+        };
+        assert_eq!(
+            rig.asked(),
+            rig.questions(&[("probe", why.clone()), ("later", why)])
+        );
+        assert_eq!(mw.seen(), results(&[("t1", &raw)]));
+    }
+}
+
+#[tokio::test]
+async fn abandoned_call_to_a_tool_that_is_gone_asks_the_conversation_only() {
+    for level in LEVELS {
+        let rig = Rig::new(level);
+        let mut chat = Conversation::builder(model(&[("t1", "ghost")]))
+            .tool_dyn(Arc::new(rig.tool("ghost", Does::Return)))
+            .middleware(mw(&rig, vec![("t1", Gate::Defer)]))
+            .build()
+            .expect("build");
+        chat.run("hi").await.expect("suspends");
+        let mut restored = ConversationBuilder::from_snapshot(model(&[]), chat.snapshot())
+            .stopped_result(rig.fallback())
+            .build()
+            .expect("build");
+
+        restored.abandon_suspension("gone").expect("abandons");
+
+        let expected = rig.expected("ghost", "Tool not run: gone");
+        assert_eq!(
+            tool_results(restored.messages()),
+            results(&[("t1", &expected)]),
+            "{level:?}"
+        );
+        let why = EngineStop::AbandonedSuspension {
+            reason: "gone".into(),
+        };
+        assert_eq!(rig.asked(), rig.questions(&[("ghost", why)]));
+    }
 }
