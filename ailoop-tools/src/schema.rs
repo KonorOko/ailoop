@@ -43,12 +43,9 @@ macro_rules! impl_primitive {
     };
 }
 
-impl_primitive!(
-    i8, i16, i32, i64, i128, isize,
-    u8, u16, u32, u64, u128, usize,
-    f32, f64,
-    => {"type": "number"}
-);
+impl_primitive!(i8, i16, i32, i64, i128, isize, => {"type": "integer"});
+impl_primitive!(u8, u16, u32, u64, u128, usize, => {"type": "integer", "minimum": 0});
+impl_primitive!(f32, f64, => {"type": "number"});
 
 impl_primitive!(String, => {"type": "string"});
 impl_primitive!(bool, => {"type": "boolean"});
