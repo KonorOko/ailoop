@@ -72,8 +72,9 @@ pub trait Tool: Send + Sync + Sized {
     /// into the same shape.
     type Output: Serialize + Send;
     /// Failure type. Surfaced to the model as a [`ToolResultContent`]
-    /// with `is_error: true` (rendered via `Display`); never reaches
-    /// [`EngineError`](https://docs.rs/ailoop).
+    /// with `is_error: true`, whose text comes from
+    /// [`render_error`](Self::render_error) (by default, the error's
+    /// `Display`); never reaches [`EngineError`](https://docs.rs/ailoop).
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// JSON-Schema description of this tool that the model sees in
@@ -103,6 +104,30 @@ pub trait Tool: Send + Sync + Sized {
     fn stopped_result(&self, _why: &EngineStop) -> Option<ToolResultContent> {
         None
     }
+
+    /// What the model reads when the arguments of a call don't
+    /// deserialize into [`Args`](Self::Args). The blanket
+    /// [`ToolDyn::call`] impl calls this instead of
+    /// [`call`](Self::call), which does not run.
+    ///
+    /// Defaults to the text `Invalid args: {err}`.
+    ///
+    /// The result always has `is_error: true`, whatever the returned
+    /// content says; its blocks are kept as they are.
+    fn invalid_args(&self, err: serde_json::Error) -> ToolResultContent {
+        ToolResultContent::error(format!("Invalid args: {err}"))
+    }
+
+    /// What the model reads when [`call`](Self::call) returns `Err`.
+    /// The blanket [`ToolDyn::call`] impl calls this with that error.
+    ///
+    /// Defaults to the error's `Display` text.
+    ///
+    /// The result always has `is_error: true`, whatever the returned
+    /// content says; its blocks are kept as they are.
+    fn render_error(&self, err: &Self::Error) -> ToolResultContent {
+        ToolResultContent::error(err.to_string())
+    }
 }
 
 /// Object-safe sibling of [`Tool`] used wherever the registry needs
@@ -127,6 +152,9 @@ pub trait ToolDyn: Send + Sync {
     /// them as a tool reply — never as `Err`. The `Result`-shaped
     /// surface for transport-level failures lives on
     /// [`ToolRegistry::tool_call`].
+    ///
+    /// For a typed [`Tool`], what the model reads for bad args or an `Err`
+    /// comes from [`Tool::invalid_args`] and [`Tool::render_error`].
     ///
     /// `ctx` carries per-dispatch identifiers and a
     /// [`ToolActivation`](crate::ToolActivation) handle for tools
@@ -243,7 +271,7 @@ impl<T: Tool> ToolDyn for T {
     async fn call(&self, args: serde_json::Value, ctx: &ToolContext) -> ToolResultContent {
         let typed: T::Args = match serde_json::from_value(args) {
             Ok(a) => a,
-            Err(e) => return ToolResultContent::error(format!("Invalid args: {e}")),
+            Err(e) => return self.invalid_args(e).with_is_error(true),
         };
 
         match T::call(self, typed, ctx).await {
@@ -252,7 +280,7 @@ impl<T: Tool> ToolDyn for T {
                 Ok(v) => ToolResultContent::text(v.to_string()),
                 Err(e) => ToolResultContent::error(format!("Failed to serialize tool output: {e}")),
             },
-            Err(e) => ToolResultContent::error(format!("{e}")),
+            Err(e) => self.render_error(&e).with_is_error(true),
         }
     }
 }
@@ -466,9 +494,10 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ailoop_core::{ToolDefinition, ToolTag};
+    use ailoop_core::{ToolDefinition, ToolResultBlock, ToolTag};
     use serde::Deserialize;
     use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::NamedTempFile;
 
     fn temp_with_content(content: &str) -> NamedTempFile {
@@ -551,6 +580,126 @@ mod tests {
         );
         let silent: Arc<dyn ToolDyn> = Arc::new(ReadFile);
         assert_eq!(silent.stopped_result(&why), None);
+    }
+
+    #[derive(Deserialize)]
+    struct OwnTextsArgs {
+        fail: bool,
+    }
+
+    #[derive(Default)]
+    struct OwnTexts {
+        runs: AtomicUsize,
+        renders: AtomicUsize,
+    }
+
+    impl Tool for OwnTexts {
+        const NAME: &'static str = "own_texts";
+
+        type Args = OwnTextsArgs;
+        type Error = std::io::Error;
+        type Output = String;
+
+        async fn call(
+            &self,
+            args: Self::Args,
+            _ctx: &ToolContext,
+        ) -> Result<Self::Output, Self::Error> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if args.fail {
+                Err(std::io::Error::other("boom"))
+            } else {
+                Ok("done".into())
+            }
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(Self::NAME, "own texts", serde_json::json!({}), vec![])
+        }
+
+        fn invalid_args(&self, err: serde_json::Error) -> ToolResultContent {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            ToolResultContent::text(format!("bad arguments: {err}"))
+        }
+
+        fn render_error(&self, err: &Self::Error) -> ToolResultContent {
+            self.renders.fetch_add(1, Ordering::SeqCst);
+            ToolResultContent::from_blocks(vec![
+                ToolResultBlock::text(format!("failed: {err}")),
+                ToolResultBlock::text("try again"),
+            ])
+        }
+    }
+
+    #[tokio::test]
+    async fn default_error_texts() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ReadFile)).unwrap();
+
+        let bad_args = serde_json::json!({ "path": 7 });
+        let Err(args_error) = serde_json::from_value::<ReadFileArgs>(bad_args.clone()) else {
+            panic!("arguments must not deserialize");
+        };
+        let result = registry.tool_call("read_file", bad_args).await.unwrap();
+        assert_eq!(
+            result,
+            ToolResultContent::error(format!("Invalid args: {args_error}"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let io_error = std::fs::read_to_string(&missing).unwrap_err();
+        let result = registry
+            .tool_call("read_file", serde_json::json!({ "path": missing }))
+            .await
+            .unwrap();
+        assert_eq!(result, ToolResultContent::error(io_error.to_string()));
+    }
+
+    #[tokio::test]
+    async fn own_error_texts_are_always_errors() {
+        let tool = Arc::new(OwnTexts::default());
+        let mut registry = ToolRegistry::new();
+        registry.register(tool.clone()).unwrap();
+
+        let bad_args = serde_json::json!({ "fail": "yes" });
+        let Err(args_error) = serde_json::from_value::<OwnTextsArgs>(bad_args.clone()) else {
+            panic!("arguments must not deserialize");
+        };
+        let result = registry.tool_call("own_texts", bad_args).await.unwrap();
+        assert_eq!(
+            result,
+            ToolResultContent::error(format!("bad arguments: {args_error}"))
+        );
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+
+        let result = registry
+            .tool_call("own_texts", serde_json::json!({ "fail": true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            ToolResultContent::from_blocks(vec![
+                ToolResultBlock::text("failed: boom"),
+                ToolResultBlock::text("try again"),
+            ])
+            .with_is_error(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_call_renders_no_error_text() {
+        let tool = Arc::new(OwnTexts::default());
+        let mut registry = ToolRegistry::new();
+        registry.register(tool.clone()).unwrap();
+
+        let result = registry
+            .tool_call("own_texts", serde_json::json!({ "fail": false }))
+            .await
+            .unwrap();
+
+        assert_eq!(result, ToolResultContent::text("done"));
+        assert_eq!(tool.renders.load(Ordering::SeqCst), 0);
     }
 
     #[test]
