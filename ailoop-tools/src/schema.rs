@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 ///
 /// Blanket impls cover primitives, [`Vec`], [`Option`], [`Box`],
 /// `HashMap<String, V>`, `BTreeMap<String, V>`, and tuples up to
-/// arity 8. Derive
+/// arity 8. Signed integers give `{"type":"integer"}`, unsigned ones
+/// `{"type":"integer","minimum":0}`, and `f32` / `f64`
+/// `{"type":"number"}`. Derive
 /// [`#[derive(ToolJsonType)]`](https://docs.rs/ailoop) on a C-style
 /// enum to emit `{"type":"string","enum":[...]}`. Implement the
 /// trait by hand for richer custom shapes.

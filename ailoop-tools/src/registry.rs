@@ -72,8 +72,9 @@ pub trait Tool: Send + Sync + Sized {
     /// into the same shape.
     type Output: Serialize + Send;
     /// Failure type. Surfaced to the model as a [`ToolResultContent`]
-    /// with `is_error: true` (rendered via `Display`); never reaches
-    /// [`EngineError`](https://docs.rs/ailoop).
+    /// with `is_error: true`, whose text comes from
+    /// [`render_error`](Self::render_error) (by default, the error's
+    /// `Display`); never reaches [`EngineError`](https://docs.rs/ailoop).
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// JSON-Schema description of this tool that the model sees in
@@ -151,6 +152,9 @@ pub trait ToolDyn: Send + Sync {
     /// them as a tool reply — never as `Err`. The `Result`-shaped
     /// surface for transport-level failures lives on
     /// [`ToolRegistry::tool_call`].
+    ///
+    /// For a typed [`Tool`], what the model reads for bad args or an `Err`
+    /// comes from [`Tool::invalid_args`] and [`Tool::render_error`].
     ///
     /// `ctx` carries per-dispatch identifiers and a
     /// [`ToolActivation`](crate::ToolActivation) handle for tools
