@@ -48,6 +48,24 @@ async fn deploy(service: String) -> String {
 
 See the `ailoop-tools` README for when the engine asks for that text.
 
+`#[ailoop_tool]` has no argument for what the model reads when the
+arguments don't parse or the function returns `Err`: to change those
+texts, implement `Tool` by hand (see "Error texts" in the
+`ailoop-tools` README).
+
+## Numbers in the schema
+
+| Rust type | JSON Schema |
+| --- | --- |
+| `i8` to `i128`, `isize` | `{"type": "integer"}` |
+| `u8` to `u128`, `usize` | `{"type": "integer", "minimum": 0}` |
+| `f32`, `f64` | `{"type": "number"}` |
+
+The same holds inside `Option`, `Vec`, maps, tuples and `Box`. The
+schema does not state the upper bound of a type, or the lower bound of a
+signed one: a value that does not fit fails when the arguments are
+parsed.
+
 See the [workspace README](https://github.com/KonorOko/ailoop) for
 the big picture.
 
