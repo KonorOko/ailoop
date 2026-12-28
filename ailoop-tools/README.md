@@ -65,6 +65,68 @@ A dropped run stream cannot wait for anything: dropping it drops every
 call still running, whatever its policy. A tool whose work must never
 be left half done has to spawn its own task for that work.
 
+## Error texts
+
+A typed `Tool` chooses what the model reads when a call fails:
+
+- `invalid_args`: the arguments don't deserialize into `Args`, so `call`
+  does not run. By default, `Invalid args: {err}`.
+- `render_error`: `call` returned `Err`. By default, the error's
+  `Display`.
+
+```rust
+use ailoop::{Tool, ToolContext, ToolDefinition, ToolResultContent};
+
+#[derive(serde::Deserialize)]
+struct ReadNoteArgs {
+    path: String,
+}
+
+struct ReadNote;
+
+impl Tool for ReadNote {
+    const NAME: &'static str = "read_note";
+
+    type Args = ReadNoteArgs;
+    type Output = String;
+    type Error = std::io::Error;
+
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            Self::NAME,
+            "Read a note",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+            }),
+            vec![],
+        )
+    }
+
+    async fn call(&self, args: ReadNoteArgs, _ctx: &ToolContext) -> Result<String, std::io::Error> {
+        std::fs::read_to_string(args.path)
+    }
+
+    fn invalid_args(&self, err: serde_json::Error) -> ToolResultContent {
+        ToolResultContent::text(format!("Send `path` as a string: {err}"))
+    }
+
+    fn render_error(&self, err: &std::io::Error) -> ToolResultContent {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => {
+                ToolResultContent::text("There is no note at that path. List the notes first.")
+            }
+            _ => ToolResultContent::text(format!("Could not read the note: {err}")),
+        }
+    }
+}
+```
+
+Whatever they return is recorded with `is_error: true`, and its blocks are
+kept as they are. The text for an `Output` that fails to serialize
+(`Failed to serialize tool output: …`) cannot be changed.
+
 ## Stop texts
 
 When the engine cuts off a call or does not run it, it answers the call

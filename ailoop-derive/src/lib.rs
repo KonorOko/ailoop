@@ -475,8 +475,13 @@ fn get_json_type(ty: &Type) -> proc_macro2::TokenStream {
                     }
                     fallback_via_trait(ty)
                 }
-                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
-                | "u128" | "usize" | "f32" | "f64" => {
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" => {
+                    quote! { ::serde_json::json!({"type": "integer"}) }
+                }
+                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => {
+                    quote! { ::serde_json::json!({"type": "integer", "minimum": 0}) }
+                }
+                "f32" | "f64" => {
                     quote! { ::serde_json::json!({"type": "number"}) }
                 }
                 "String" | "str" => {

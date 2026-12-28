@@ -122,6 +122,13 @@ and this project adheres to
   when the engine waits for a `CancelPolicy::Await` call and records what
   it returned. Both may run inside a `Drop`, so they must not block or
   panic. See the `ailoop-tools` README.
+- `Tool::invalid_args` and `Tool::render_error`: a typed tool chooses what
+  the model reads when the arguments of a call don't deserialize and when
+  `call` returns `Err`. They return a `ToolResultContent`, whose blocks
+  are kept and which is always recorded with `is_error: true`. The
+  defaults are the texts from before, `Invalid args: {err}` and the
+  error's `Display`, so nothing changes for a tool that does not
+  implement them. See the `ailoop-tools` README.
 
 ### Changed (BREAKING)
 
@@ -295,6 +302,15 @@ and this project adheres to
   run is cancelled before the batch ends, a call `cancel_tool` stopped
   that had returned nothing gets the abort's text, with no hooks and
   `cancelled` unset (a `CancelPolicy::Await` call keeps its result).
+- `#[ailoop_tool]` and the `ToolJsonType` impls describe integers as
+  integers in the schema. Before, every number was `{"type": "number"}`.
+  Now `i8` to `i128` and `isize` are `{"type": "integer"}`, and `u8` to
+  `u128` and `usize` are `{"type": "integer", "minimum": 0}`, also inside
+  `Option`, `Vec`, maps, tuples and `Box`; `f32` and `f64` stay
+  `{"type": "number"}`. The model is no longer told that an integer may
+  have decimals. Existing tools change without touching their code, so
+  anything that compares or stores the schema, such as a snapshot test,
+  sees the difference.
 
 ### Migration
 
