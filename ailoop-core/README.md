@@ -27,7 +27,9 @@ when:
 - `ChatMiddleware`, `HookAction`, `ToolDecision` — the extension
   point for transforms, gating, and observation.
 - `CompletionClient`, `CompletionModel` — the contract every
-  provider adapter implements.
+  provider adapter implements. `CompletionModel::supports` says
+  whether a model accepts a `Capability` (images, tools), or `None`
+  when the adapter does not know.
 - `RetryingModel`, `Retryable`, `RetryConfig` — backoff decorator
   that wraps any `CompletionModel`.
 

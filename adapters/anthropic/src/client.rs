@@ -20,6 +20,7 @@ const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 pub struct AnthropicClient {
     pub(crate) http_client: HttpClient,
     pub(crate) base_url: String,
+    pub(crate) models_url: Option<String>,
     pub(crate) api_key: String,
     pub(crate) anthropic_version: String,
     pub(crate) beta_features: Vec<String>,
@@ -66,10 +67,21 @@ impl AnthropicClient {
         Self {
             http_client: HttpClient::new(),
             base_url: base_url.into(),
+            models_url: None,
             api_key: api_key.into(),
             anthropic_version: DEFAULT_ANTHROPIC_VERSION.into(),
             beta_features: Vec::new(),
         }
+    }
+
+    /// Set the URL [`list_models`](Self::list_models) sends its `GET`
+    /// to, for a proxy whose model listing is not next to its messages
+    /// endpoint. A query the URL already carries is kept. Without this,
+    /// the URL is the messages URL with its last segment, `messages`,
+    /// replaced by `models`.
+    pub fn with_models_url(mut self, url: impl Into<String>) -> Self {
+        self.models_url = Some(url.into());
+        self
     }
 
     /// Override the `anthropic-version` header sent on every request.

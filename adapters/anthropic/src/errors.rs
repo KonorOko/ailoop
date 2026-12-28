@@ -126,7 +126,8 @@ impl AnthropicApiErrorKind {
     }
 }
 
-/// Failure surface of [`AnthropicChatModel::chat_stream`](crate::AnthropicChatModel)
+/// Failure surface of [`AnthropicChatModel::chat_stream`](crate::AnthropicChatModel),
+/// [`AnthropicClient::list_models`](crate::AnthropicClient::list_models)
 /// and the surrounding HTTP / SSE plumbing.
 ///
 /// Wrapped by the façade as
@@ -177,8 +178,12 @@ pub enum AnthropicError {
     #[error("SSE parse error: {0}")]
     Sse(#[from] eventsource_stream::EventStreamError<reqwest::Error>),
 
-    /// JSON deserialization of an event payload failed. Permanent.
-    #[error("malformed event payload: {0}")]
+    /// A payload could not be read: JSON deserialization of a stream
+    /// event failed, or a successful response of
+    /// [`list_models`](crate::AnthropicClient::list_models) was not a
+    /// readable model list or paginated wrongly (more pages with no
+    /// cursor, or a repeated one). Permanent.
+    #[error("malformed payload: {0}")]
     Json(#[from] serde_json::Error),
 
     /// Mid-stream error event delivered over SSE. No HTTP headers are
@@ -206,11 +211,16 @@ pub enum AnthropicError {
         message: String,
     },
 
-    /// Configuration error surfaced from
-    /// [`AnthropicClient::from_env`](crate::AnthropicClient::from_env) /
-    /// [`from_env_var`](crate::AnthropicClient::from_env_var): the API
-    /// key variable is missing or not valid Unicode. Permanent.
-    #[error("missing required configuration: {0}")]
+    /// The client is not set up for the operation. Permanent.
+    ///
+    /// - From [`AnthropicClient::from_env`](crate::AnthropicClient::from_env) /
+    ///   [`from_env_var`](crate::AnthropicClient::from_env_var): the API
+    ///   key variable is missing or not valid Unicode.
+    /// - From [`list_models`](crate::AnthropicClient::list_models): the
+    ///   models URL is not a valid `http` or `https` URL or cannot be
+    ///   derived from the messages URL, or the server has no model list
+    ///   at it (404).
+    #[error("invalid configuration: {0}")]
     Config(String),
 }
 

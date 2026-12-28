@@ -22,6 +22,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 
+use crate::provider_error::Capability;
 use crate::request::ChatRequest;
 use crate::stream::StreamChunk;
 use crate::traits::CompletionModel;
@@ -134,6 +135,10 @@ where
 
     fn model(&self) -> &str {
         self.inner.model()
+    }
+
+    fn supports(&self, capability: Capability) -> Option<bool> {
+        self.inner.supports(capability)
     }
 
     async fn chat_stream(

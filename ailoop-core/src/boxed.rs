@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
-use crate::provider_error::{ProviderError, ProviderErrorKind};
+use crate::provider_error::{Capability, ProviderError, ProviderErrorKind};
 use crate::request::ChatRequest;
 use crate::retry::{RetryClassification, Retryable};
 use crate::stream::StreamChunk;
@@ -95,6 +95,10 @@ impl CompletionModel for BoxedModel {
         self.inner.erased_model()
     }
 
+    fn supports(&self, capability: Capability) -> Option<bool> {
+        self.inner.erased_supports(capability)
+    }
+
     async fn chat_stream(
         &self,
         req: ChatRequest,
@@ -110,6 +114,8 @@ trait ErasedModel: Send + Sync {
     fn erased_name(&self) -> &str;
 
     fn erased_model(&self) -> &str;
+
+    fn erased_supports(&self, capability: Capability) -> Option<bool>;
 
     async fn chat_stream_erased(
         &self,
@@ -129,6 +135,10 @@ where
 
     fn erased_model(&self) -> &str {
         self.model()
+    }
+
+    fn erased_supports(&self, capability: Capability) -> Option<bool> {
+        self.supports(capability)
     }
 
     async fn chat_stream_erased(
@@ -350,6 +360,63 @@ mod tests {
         let boxed_calls = calls.load(Ordering::SeqCst);
 
         [(typed_calls, typed_err), (boxed_calls, boxed_err)]
+    }
+
+    struct ImagesOnlyModel(ScriptedModel);
+
+    #[async_trait]
+    impl CompletionModel for ImagesOnlyModel {
+        type Error = ScriptedError;
+
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+
+        fn model(&self) -> &str {
+            self.0.model()
+        }
+
+        fn supports(&self, capability: Capability) -> Option<bool> {
+            Some(capability == Capability::Images)
+        }
+
+        async fn chat_stream(
+            &self,
+            req: ChatRequest,
+        ) -> Result<BoxStream<'static, Result<StreamChunk, Self::Error>>, Self::Error> {
+            self.0.chat_stream(req).await
+        }
+    }
+
+    /// What `model` answers for images and tools, in that order, bare
+    /// and behind every combination of the two wrappers.
+    fn supports_through_wrappers<M>(model: fn() -> M) -> [[Option<bool>; 2]; 5]
+    where
+        M: CompletionModel<Error = ScriptedError> + 'static,
+    {
+        fn ask(model: &impl CompletionModel) -> [Option<bool>; 2] {
+            [Capability::Images, Capability::Tools].map(|c| model.supports(c))
+        }
+
+        [
+            ask(&model()),
+            ask(&BoxedModel::new(model())),
+            ask(&RetryingModel::new(model())),
+            ask(&RetryingModel::new(BoxedModel::new(model()))),
+            ask(&BoxedModel::new(RetryingModel::new(model()))),
+        ]
+    }
+
+    #[test]
+    fn wrappers_forward_what_the_model_supports() {
+        let answers = supports_through_wrappers(|| ImagesOnlyModel(ScriptedModel::new([])));
+        assert_eq!(answers, [[Some(true), Some(false)]; 5]);
+    }
+
+    #[test]
+    fn a_model_that_does_not_say_what_it_supports_answers_none() {
+        let answers = supports_through_wrappers(|| ScriptedModel::new([]));
+        assert_eq!(answers, [[None, None]; 5]);
     }
 
     #[tokio::test]
