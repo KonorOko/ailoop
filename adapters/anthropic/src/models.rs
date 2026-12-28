@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
+use serde::de::Error as _;
 
 use crate::client::AnthropicClient;
 use crate::error_body::{classify_http_error, parse_retry_after};
@@ -19,7 +20,8 @@ pub struct AnthropicModelInfo {
     /// The name to show to a person.
     pub display_name: String,
     /// When the model was released, as the RFC 3339 text the server
-    /// sent.
+    /// sent. Anthropic may send the epoch date when it does not know the
+    /// release date.
     pub created_at: String,
     /// Whether the model accepts images
     /// (`capabilities.image_input.supported`). `None` when the server
@@ -93,14 +95,16 @@ impl AnthropicClient {
     ///   models URL is not a valid `http` or `https` URL, or when none
     ///   was set and the messages URL does not end in `/messages` (a
     ///   trailing slash or a query counts as not ending in it).
-    /// - [`AnthropicError::Config`] when the server says there are more
-    ///   pages but gives no cursor, or one already requested.
-    /// - [`AnthropicError::Api`] or [`AnthropicError::Status`] for a
-    ///   non-success status.
+    /// - [`AnthropicError::Config`] for a 404: the server has no model
+    ///   list at the models URL. Set the right one with
+    ///   [`with_models_url`](Self::with_models_url).
+    /// - [`AnthropicError::Api`] or [`AnthropicError::Status`] for any
+    ///   other non-success status.
     /// - [`AnthropicError::Http`] for a transport failure.
     /// - [`AnthropicError::Json`] when a successful response is not a
     ///   model list, including a model without `id`, `display_name` or
-    ///   `created_at`.
+    ///   `created_at`, or when it says there are more pages but gives no
+    ///   cursor, or one already requested.
     pub async fn list_models(&self) -> Result<Vec<AnthropicModelInfo>, AnthropicError> {
         let url = self.resolve_models_url()?;
         let mut models = Vec::new();
@@ -113,14 +117,15 @@ impl AnthropicClient {
                 return Ok(models);
             }
             let cursor = page.last_id.ok_or_else(|| {
-                AnthropicError::Config(
-                    "the model list says it has more pages but has no last_id".into(),
+                serde_json::Error::custom(
+                    "the model list says it has more pages but has no last_id",
                 )
             })?;
             if !requested.insert(cursor.clone()) {
-                return Err(AnthropicError::Config(format!(
+                return Err(serde_json::Error::custom(format!(
                     "the model list repeated the cursor {cursor:?}"
-                )));
+                ))
+                .into());
             }
             after_id = Some(cursor);
         }
@@ -178,6 +183,13 @@ impl AnthropicClient {
         }
 
         let response = request.send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(AnthropicError::Config(
+                "the server has no model list at the models URL (404); set the models URL \
+                 with with_models_url"
+                    .into(),
+            ));
+        }
         if !response.status().is_success() {
             let status = response.status();
             let retry_after = parse_retry_after(response.headers());
