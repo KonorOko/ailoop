@@ -66,8 +66,10 @@ pub enum ProviderErrorKind {
     Other,
 }
 
-/// A feature a model or adapter may not support. Carried by
-/// [`ProviderErrorKind::Unsupported`].
+/// A feature a model or adapter may not support. Ask about it before a
+/// call with [`CompletionModel::supports`](crate::CompletionModel::supports);
+/// [`ProviderErrorKind::Unsupported`] names it when a call fails for
+/// lack of it.
 ///
 /// `#[non_exhaustive]`: match it with a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

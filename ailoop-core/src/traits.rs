@@ -49,7 +49,9 @@ pub trait CompletionModel: Send + Sync {
     /// which is what the default returns.
     ///
     /// Answers from what the adapter already knows, without going to
-    /// the network.
+    /// the network. A type that wraps another `CompletionModel` should
+    /// forward this method, or it answers `None` whatever the inner
+    /// model says.
     fn supports(&self, capability: Capability) -> Option<bool> {
         match capability {
             Capability::Images | Capability::Tools => None,

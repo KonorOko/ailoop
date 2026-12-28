@@ -34,9 +34,13 @@
 //! ## Mini-index
 //!
 //! - [`AnthropicClient`] — connection + auth + header configuration.
+//! - [`AnthropicClient::list_models`] — the models the API key can use,
+//!   each as an [`AnthropicModelInfo`].
 //! - [`AnthropicChatModel`] — the [`CompletionModel`] implementation
 //!   built by [`AnthropicClient::model`] /
 //!   [`CompletionClient::completion_model`](ailoop_core::CompletionClient::completion_model).
+//!   Its [`supports`](ailoop_core::CompletionModel::supports) answers
+//!   for images and tools from the model id, without a request.
 //! - [`AnthropicError`] / [`AnthropicApiErrorKind`] — typed failure
 //!   surface.
 //! - [`OnlineCalibratedTokenizer`] — recommended production

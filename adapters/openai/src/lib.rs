@@ -62,6 +62,11 @@
 //! not publish it; those fields stay `None` rather than being guessed
 //! from the model's name.
 //!
+//! Pass the answer, or a [`ModelCapabilities`] built by hand, to
+//! [`OpenAIChatModel::with_capabilities`] and the model's
+//! [`supports`](ailoop_core::CompletionModel::supports) answers with it.
+//! Without it, `supports` answers `None`.
+//!
 //! ## Not covered
 //!
 //! - The Responses API, and reasoning round-trip: reasoning blocks are
