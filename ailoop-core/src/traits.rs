@@ -1,6 +1,6 @@
 use futures::stream::BoxStream;
 
-use crate::{request::ChatRequest, stream::StreamChunk};
+use crate::{provider_error::Capability, request::ChatRequest, stream::StreamChunk};
 
 /// Factory for [`CompletionModel`] handles bound to a provider
 /// account / endpoint.
@@ -43,6 +43,18 @@ pub trait CompletionModel: Send + Sync {
     /// (`"claude-sonnet-4-5"`), Azure deployment name, etc. The
     /// engine surfaces this in tracing and the JSON tracer envelope.
     fn model(&self) -> &str;
+
+    /// Whether the model accepts `capability`: `Some(true)` if it does,
+    /// `Some(false)` if it does not, `None` if the adapter does not know,
+    /// which is what the default returns.
+    ///
+    /// Answers from what the adapter already knows, without going to
+    /// the network.
+    fn supports(&self, capability: Capability) -> Option<bool> {
+        match capability {
+            Capability::Images | Capability::Tools => None,
+        }
+    }
 
     /// Open a streaming completion. Returns a stream of
     /// `Result<StreamChunk, Self::Error>` so per-chunk transport
