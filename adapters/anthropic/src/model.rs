@@ -3,9 +3,9 @@ use crate::error_body::{classify_http_error, parse_retry_after};
 use crate::errors::AnthropicError;
 use crate::request::build_body;
 use crate::stream::process_response;
-use crate::thinking::{Shape, ThinkingMode};
+use crate::thinking::{Shape, ThinkingMode, is_recognised};
 
-use ailoop_core::{ChatRequest, CompletionModel, StreamChunk};
+use ailoop_core::{Capability, ChatRequest, CompletionModel, StreamChunk};
 use futures::stream::BoxStream;
 
 /// [`CompletionModel`] implementation bound to a specific Anthropic
@@ -141,6 +141,22 @@ impl CompletionModel for AnthropicChatModel {
         &self.model
     }
 
+    /// `Some(true)` for [`Capability::Images`] and [`Capability::Tools`]
+    /// when the model id names an `opus`, `sonnet`, `haiku`, `fable` or
+    /// `mythos` model with its version, or a Claude 3 model, in the
+    /// bare, dated, Vertex or Bedrock spelling. `None` for any other id,
+    /// such as an alias behind a proxy, and for any other capability.
+    /// Never `Some(false)`.
+    ///
+    /// [`thinking_mode`](AnthropicChatModel::thinking_mode) does not
+    /// change the answer.
+    fn supports(&self, capability: Capability) -> Option<bool> {
+        match capability {
+            Capability::Images | Capability::Tools => is_recognised(&self.model).then_some(true),
+            _ => None,
+        }
+    }
+
     async fn chat_stream(
         &self,
         req: ChatRequest,
@@ -184,6 +200,73 @@ mod tests {
 
     fn model() -> AnthropicChatModel {
         AnthropicClient::new("key".into()).model("claude-opus-5-5")
+    }
+
+    fn assert_supports(model: AnthropicChatModel, expected: Option<bool>) {
+        for capability in [Capability::Images, Capability::Tools] {
+            assert_eq!(
+                model.supports(capability),
+                expected,
+                "{} {capability:?}",
+                model.model()
+            );
+        }
+    }
+
+    #[test]
+    fn recognised_families_support_images_and_tools() {
+        let client = AnthropicClient::new("key".into());
+        for id in [
+            "claude-3-haiku-20240307",
+            "claude-3-opus-20240229",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-haiku-latest",
+            "claude-3-5-sonnet-v2@20241022",
+            "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+            "claude-opus-5-5",
+            "claude-opus-4-5-20251101",
+            "claude-opus-4-5@20251101",
+            "anthropic.claude-opus-5-5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-5-20250929",
+            "CLAUDE-SONNET-4-6",
+            "claude-haiku-5-5",
+            "anthropic.claude-haiku-4-5-20251001-v1:0",
+            "claude-fable-5",
+            "claude-fable-5-1@20261101",
+            "us.anthropic.claude-fable-5-2-20261101-v1:0",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2-20261101",
+            "US.ANTHROPIC.CLAUDE-MYTHOS-5-1-V1:0",
+        ] {
+            assert_supports(client.clone().model(id), Some(true));
+        }
+    }
+
+    #[test]
+    fn unrecognised_ids_have_unknown_support() {
+        let client = AnthropicClient::new("key".into());
+        for id in [
+            "claude",
+            "claude-next",
+            "my-proxy-alias",
+            "claude-opus-latest",
+            "claude-2.1",
+            "claude-instant-1.2",
+            "gpt-4o",
+        ] {
+            assert_supports(client.clone().model(id), None);
+        }
+    }
+
+    #[test]
+    fn thinking_mode_does_not_change_support() {
+        for mode in [ThinkingMode::Budget, ThinkingMode::Adaptive] {
+            let m = AnthropicClient::new("key".into())
+                .model("my-proxy-alias")
+                .thinking_mode(mode);
+            assert_supports(m, None);
+        }
     }
 
     #[test]
