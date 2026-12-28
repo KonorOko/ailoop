@@ -14,6 +14,8 @@ event model, with support for:
   `service_tier` on `StreamChunk::TurnFinished`
 - Sampling controls (`temperature`, `top_p`, `top_k`,
   `stop_sequences`) and `tool_choice`
+- `list_models()` over `GET /v1/models`, and `supports()` for whether
+  a model accepts images and tools
 
 ```toml
 [dependencies]
@@ -31,6 +33,31 @@ let mut chat = Conversation::builder(model).build()?;
 let outcome = chat.run("Hello!").await?;
 # Ok(()) }
 ```
+
+List the models the key can use, and ask a model what it accepts:
+
+```rust,no_run
+use ailoop::{Capability, CompletionModel};
+use ailoop_anthropic::AnthropicClient;
+
+# async fn run() -> Result<(), Box<dyn std::error::Error>> {
+let client = AnthropicClient::from_env()?;
+for info in client.list_models().await? {
+    println!("{} ({}), images: {:?}", info.id, info.display_name, info.images);
+}
+
+let model = client.model("claude-sonnet-4-6");
+assert_eq!(model.supports(Capability::Tools), Some(true));
+# Ok(()) }
+```
+
+`list_models()` reports images and token limits when the server does; it
+does not say whether a model accepts tools. `supports()` does not use
+that list: it reads the model id, without a request, and answers
+`Some(true)` for Claude 3 and later (`opus`, `sonnet`, `haiku`, `fable`
+and `mythos`) and `None` for an id it does not recognize, such as an
+alias behind a proxy. If your proxy does not serve the list next to
+`/messages`, set its URL with `with_models_url`.
 
 Set `ANTHROPIC_API_KEY` in your environment (a `.env` file at the
 repo root also works).

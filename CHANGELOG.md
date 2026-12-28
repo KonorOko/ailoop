@@ -129,6 +129,36 @@ and this project adheres to
   defaults are the texts from before, `Invalid args: {err}` and the
   error's `Display`, so nothing changes for a tool that does not
   implement them. See the `ailoop-tools` README.
+- `CompletionModel::supports(Capability) -> Option<bool>`: whether a
+  model accepts images or tools, asked without knowing the adapter.
+  `None` means the adapter does not know, and is the default, so existing
+  implementations keep compiling. It answers from what the adapter
+  already knows, without going to the network, and does not change what
+  requests send. `BoxedModel` and `RetryingModel` forward it; a wrapper of
+  your own around a `CompletionModel` should forward it too, or it answers
+  `None` whatever the inner model says.
+  - `ailoop-anthropic` answers from the model id: `Some(true)` for images
+    and tools on Claude 3 and later (`opus`, `sonnet`, `haiku`, `fable`
+    and `mythos`, in their bare, dated, Vertex and Bedrock spellings),
+    `None` for any other id. Never `Some(false)`.
+  - `ailoop-openai` answers what `OpenAIChatModel::with_capabilities` was
+    given, `None` without it.
+- `OpenAIChatModel::with_capabilities(ModelCapabilities)` records what a
+  model accepts, so that `supports` answers with it. Pass what
+  `OpenAIClient::model_capabilities` returned, or a value built with
+  `ModelCapabilities::new`. Nothing is inferred from the model's name.
+- `AnthropicClient::list_models` lists the models the API key can use,
+  from `GET /v1/models`, following the pagination to the last page. Each
+  one is an `AnthropicModelInfo` (`#[non_exhaustive]`) with `id`,
+  `display_name`, `created_at` and, when the server reports them,
+  `images`, `max_input_tokens` and `max_tokens`. The endpoint does not say
+  whether a model accepts tools. The URL is the messages URL with
+  `messages` replaced by `models`; `AnthropicClient::with_models_url` sets
+  another one, for a proxy with a different layout. `list_models` fails
+  with `AnthropicError::Config`, before sending anything, when the models
+  URL is not a valid `http` or `https` URL, or when none was set and the
+  messages URL does not end in `/messages`; and also when the server says
+  there are more pages but gives no cursor, or repeats one.
 
 ### Changed (BREAKING)
 

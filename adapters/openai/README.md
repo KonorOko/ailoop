@@ -13,6 +13,8 @@ Ollama, LM Studio, vLLM, llama.cpp.
 - Image input (`image_url`, base64 as `data:` URIs)
 - `list_models()` over `GET /models`, and `model_capabilities()` for
   whether a model accepts images and tools, when the server says so
+- `with_capabilities()` to give a model that answer, so that
+  `CompletionModel::supports()` returns it
 - Errors sorted into `ailoop_core::ProviderErrorKind` through
   `ProviderError::kind()`: no connection, key rejected, rate limit,
   quota exhausted, model without image/tool support, model not found,
@@ -25,7 +27,7 @@ ailoop-openai = "1.0.0-rc.7"
 ```
 
 ```rust
-use ailoop::{Conversation, RetryingModel};
+use ailoop::{Capability, CompletionModel, Conversation, RetryingModel};
 use ailoop_openai::{AzureAuth, OpenAIClient};
 
 // Any of these:
@@ -38,8 +40,10 @@ let client = OpenAIClient::new(user_url).maybe_api_key(user_key);
 
 let models = client.list_models().await?;
 let caps = client.model_capabilities(&models[0].id).await?; // images / tools: Option<bool>
+let model = client.model(&models[0].id).with_capabilities(caps);
+let images = model.supports(Capability::Images); // Some(true), Some(false), or None: unknown
 
-let mut chat = Conversation::builder(RetryingModel::new(client.model(&models[0].id))).build()?;
+let mut chat = Conversation::builder(RetryingModel::new(model)).build()?;
 ```
 
 `ProviderError::kind()` on `OpenAIError` returns a `ProviderErrorKind`
@@ -57,11 +61,15 @@ retry delay comes from `Retryable::retry_classification()`. Through
   Override with `max_tokens_field`.
 - On Azure the model name is the deployment name. `list_models()` lists
   the base models the resource can deploy, not your deployments, and
-  `model_capabilities()` answers unknown without sending a request.
+  `model_capabilities()` answers unknown without sending a request. If
+  you know what a deployment accepts, pass
+  `ModelCapabilities::new(images, tools)` to `with_capabilities`.
 - "Does not support images/tools" is recognized from the server's
   message, and only when the request carried images or tools. A server
   that silently ignores an image cannot be detected; check
-  `model_capabilities` first.
+  `model_capabilities` first, or `supports` on a model that got them
+  through `with_capabilities`. `supports` only answers: it does not
+  change or filter what is sent.
 - Not covered: the Responses API, reasoning round-trip, documents,
   images inside tool results.
 
