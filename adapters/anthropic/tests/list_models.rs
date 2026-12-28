@@ -7,7 +7,7 @@ mod support;
 use std::time::Duration;
 
 use ailoop_anthropic::{AnthropicClient, AnthropicError, AnthropicModelInfo};
-use ailoop_core::{ProviderError, ProviderErrorKind};
+use ailoop_core::{ProviderError, ProviderErrorKind, RetryClassification, Retryable};
 use serde_json::{Value, json};
 use support::{FakeServer, Recorded, Reply, closed_local_url};
 
@@ -43,6 +43,12 @@ fn api_error(status: u16, error_type: &str) -> Reply {
 
 fn ids(models: &[AnthropicModelInfo]) -> Vec<&str> {
     models.iter().map(|m| m.id.as_str()).collect()
+}
+
+fn assert_blames_nothing_else(err: &AnthropicError) {
+    let text = err.to_string();
+    assert!(!text.contains("missing required configuration"), "{text}");
+    assert!(!text.contains("event payload"), "{text}");
 }
 
 fn pairs(request: &Recorded) -> Vec<(&str, &str)> {
@@ -238,6 +244,31 @@ async fn an_error_on_a_later_page_fails_the_call() {
 }
 
 #[tokio::test]
+async fn a_404_means_there_is_no_model_list_at_the_url() {
+    for reply in [
+        Reply::status_with_headers(404, &[], "404 page not found"),
+        api_error(404, "not_found_error"),
+    ] {
+        let server = FakeServer::start().await;
+        server.push(MODELS, reply);
+
+        let err = error_of(client(&server)).await;
+
+        assert!(matches!(err, AnthropicError::Config(_)), "{err:?}");
+        assert_eq!(err.kind(), ProviderErrorKind::Other);
+        assert!(
+            matches!(err.retry_classification(), RetryClassification::Permanent),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("404"), "{text}");
+        assert!(text.contains("with_models_url"), "{text}");
+        assert!(!text.contains(&server.url()), "{text}");
+        assert_blames_nothing_else(&err);
+    }
+}
+
+#[tokio::test]
 async fn keeps_the_body_of_an_error_that_is_not_json() {
     let server = FakeServer::start().await;
     server.push(
@@ -281,6 +312,7 @@ async fn rejects_a_successful_body_that_is_not_a_model_list() {
 
         assert!(matches!(err, AnthropicError::Json(_)), "{body}: {err:?}");
         assert_eq!(err.kind(), ProviderErrorKind::Other);
+        assert_blames_nothing_else(&err);
     }
 }
 
@@ -306,8 +338,10 @@ async fn more_pages_without_a_cursor_is_an_error() {
 
         let err = error_of(client(&server)).await;
 
-        assert!(matches!(err, AnthropicError::Config(_)), "{err:?}");
+        assert!(matches!(err, AnthropicError::Json(_)), "{err:?}");
         assert!(err.to_string().contains("last_id"), "{err}");
+        assert_eq!(err.kind(), ProviderErrorKind::Other);
+        assert_blames_nothing_else(&err);
         assert_eq!(server.requests().len(), 1);
     }
 }
@@ -322,8 +356,10 @@ async fn a_repeated_cursor_is_an_error() {
 
     let err = error_of(client(&server)).await;
 
-    assert!(matches!(err, AnthropicError::Config(_)), "{err:?}");
+    assert!(matches!(err, AnthropicError::Json(_)), "{err:?}");
     assert!(err.to_string().contains("cursor"), "{err}");
+    assert_eq!(err.kind(), ProviderErrorKind::Other);
+    assert_blames_nothing_else(&err);
     assert_eq!(server.requests().len(), 3);
 }
 
@@ -400,6 +436,7 @@ async fn an_unreadable_url_is_a_config_error() {
         let err = error_of(client).await;
 
         assert!(matches!(err, AnthropicError::Config(_)), "{url}: {err:?}");
+        assert_blames_nothing_else(&err);
     }
 }
 

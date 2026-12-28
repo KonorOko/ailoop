@@ -157,8 +157,10 @@ and this project adheres to
   another one, for a proxy with a different layout. `list_models` fails
   with `AnthropicError::Config`, before sending anything, when the models
   URL is not a valid `http` or `https` URL, or when none was set and the
-  messages URL does not end in `/messages`; and also when the server says
-  there are more pages but gives no cursor, or repeats one.
+  messages URL does not end in `/messages`; and also when the server
+  answers 404, which means it has no model list at that URL. A list that
+  says there are more pages but gives no cursor, or repeats one, is
+  `AnthropicError::Json`.
 
 ### Changed (BREAKING)
 
@@ -286,6 +288,10 @@ and this project adheres to
 
 ### Changed
 
+- `ailoop-anthropic`: the `Display` text of `AnthropicError::Config` is now
+  `invalid configuration: {0}` (was `missing required configuration: {0}`),
+  and that of `AnthropicError::Json` is `malformed payload: {0}` (was
+  `malformed event payload: {0}`).
 - On adaptive Anthropic models, `ReasoningEffort::Minimal` is sent as
   `effort: "low"` and does **not** turn thinking off: those models cannot
   disable it, and several reject `{"type":"disabled"}` with a 400. On
