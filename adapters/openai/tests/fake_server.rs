@@ -623,6 +623,24 @@ async fn capabilities_stay_unknown_when_nobody_says() {
     assert_eq!(caps, ModelCapabilities::default());
 }
 
+#[tokio::test]
+async fn model_answers_supports_with_what_the_server_said() {
+    let server = FakeServer::start().await;
+    server.push(
+        "/v1/models",
+        Reply::json(200, json!({"data":[{"id":"llava:7b","object":"model"}]})),
+    );
+    server.push(
+        "/api/show",
+        Reply::json(200, json!({"capabilities":["completion","vision"]})),
+    );
+    let client = OpenAIClient::new(server.base_url());
+    let caps = client.model_capabilities("llava:7b").await.unwrap();
+    let model = client.model("llava:7b").with_capabilities(caps);
+    assert_eq!(model.supports(Capability::Images), Some(true));
+    assert_eq!(model.supports(Capability::Tools), Some(false));
+}
+
 // -------------------------------------------------------------------- azure
 
 const AZURE_CHAT: &str = "/openai/v1/chat/completions";
