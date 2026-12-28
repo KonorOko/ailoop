@@ -56,7 +56,14 @@ impl Shape {
     }
 }
 
-/// `claude-{family}-{major}[-{minor}]`, with the family and version
+/// Whether `model` names a Claude model of a known family and version,
+/// in any of the spellings [`ModelId`] reads.
+pub(crate) fn is_recognised(model: &str) -> bool {
+    ModelId::parse(model).is_some()
+}
+
+/// `claude-{family}-{major}[-{minor}]`, where the family is `opus`,
+/// `sonnet`, `haiku`, `fable` or `mythos`, with the family and version
 /// read from any of the id spellings in use: bare (`claude-opus-4-5`),
 /// dated (`claude-sonnet-4-5-20250929`), Vertex (`claude-opus-4-5@20251101`)
 /// and Bedrock (`anthropic.claude-haiku-4-5-20251001-v1:0`,
@@ -84,7 +91,7 @@ impl ModelId {
                 minor: None,
             });
         }
-        if !matches!(first, "opus" | "sonnet" | "haiku") {
+        if !matches!(first, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
             return None;
         }
         let major = parts.next()?.parse().ok()?;
@@ -267,6 +274,27 @@ mod tests {
         );
         assert_eq!(auto("anthropic.claude-opus-5-5"), ADAPTIVE);
         assert_eq!(auto("CLAUDE-SONNET-4-6"), ADAPTIVE_4_6);
+    }
+
+    #[test]
+    fn fable_and_mythos_are_recognised_as_adaptive() {
+        for id in [
+            "claude-fable-5",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+            "claude-fable-5-20261101",
+            "claude-fable-5-1@20261101",
+            "us.anthropic.claude-fable-5-1-20261101-v1:0",
+            "claude-mythos-5-20261101",
+            "claude-mythos-5-1@20261101",
+            "us.anthropic.claude-mythos-5-2-20261101-v1:0",
+        ] {
+            assert!(is_recognised(id), "{id}");
+            assert_eq!(auto(id), ADAPTIVE, "{id}");
+        }
     }
 
     #[test]
