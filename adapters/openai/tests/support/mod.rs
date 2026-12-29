@@ -161,7 +161,7 @@ impl FakeServer {
         let path = request.path.clone();
         self.requests.lock().unwrap().push(request);
         let reply = self.next_reply(&path);
-        let _ = write_reply(&mut socket, reply).await;
+        write_reply(&mut socket, reply).await.expect("write reply");
     }
 }
 

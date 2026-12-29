@@ -693,9 +693,11 @@ where
                     // caller never sees: close the step so the child
                     // stays usable, and report it to the parent.
                     (FinishReason::Suspended, _) => {
-                        let _ = conv.abandon_suspension(SUB_AGENT_DEFER);
-                        ToolResultContent::text(format!("sub-agent error: {SUB_AGENT_DEFER}"))
-                            .with_is_error(true)
+                        let error = match conv.abandon_suspension(SUB_AGENT_DEFER) {
+                            Ok(_) => format!("sub-agent error: {SUB_AGENT_DEFER}"),
+                            Err(e) => format!("sub-agent error: {SUB_AGENT_DEFER}; {e}"),
+                        };
+                        ToolResultContent::text(error).with_is_error(true)
                     }
                     (FinishReason::Aborted(reason), _) if text.is_empty() => {
                         ToolResultContent::text(format!("sub-agent aborted: {reason}"))
