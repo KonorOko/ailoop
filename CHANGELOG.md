@@ -18,8 +18,7 @@ which is removed. The breaking changes affect code that builds or fully
 destructures `StreamChunk::TurnFinished`, that matches Anthropic's
 `"refusal"` stop reason or its exhausted-credit error, that sends a
 `ReasoningEffort` to an Anthropic model under an alias or relies on what
-`Minimal` and `Budget(n)` send, that passes a huge `timeout` such as
-`Duration::MAX` to mean "no limit", that aborts runs on a Tokio runtime
+`Minimal` and `Budget(n)` send, that aborts runs on a Tokio runtime
 without timers, that connects to an MCP server with a protocol version
 `rmcp` does not know, or that uses Azure OpenAI. A project that stays on
 1.0.0-rc.7 has to pin every `ailoop` crate. The MSRV is still 1.88.
@@ -269,12 +268,6 @@ section at the end has the before/after snippets.
   message (on an `invalid_request_error`, a `permission_error` or an
   unknown type). Its kind is `QuotaExhausted` and it is `Permanent`;
   before, it was a plain `InvalidRequest`, `Permission` or `Other`.
-- A `timeout` too large to add to the current time, such as
-  `Duration::MAX`, panics with `overflow when adding duration to instant`
-  when the run's stream is first polled. Before, it worked as "no limit".
-  This applies to `RunOptions::timeout`, `RunConfig::timeout` and the
-  `timeout` a `SubAgentTool` gives its child runs
-  (`SubAgentConfig::timeout`). Leave `timeout` unset for no limit.
 - Aborting a run can need the Tokio runtime's timers (`enable_time`), also
   without a `timeout`: when results still have `after` hooks to run, those
   hooks now run under a deadline (see "Changed" below). On a runtime built
@@ -527,16 +520,6 @@ section at the end has the before/after snippets.
   if err.kind() == ProviderErrorKind::QuotaExhausted {
       ask_to_add_credit();
   }
-  ```
-
-- A run without a time limit leaves `timeout` unset. The same goes for
-  `RunConfig::timeout` (`None`) and `SubAgentConfig::timeout`:
-
-  ```rust
-  // Before
-  let options = RunOptions::new().timeout(Duration::MAX);
-  // After
-  let options = RunOptions::new();
   ```
 
 - A Tokio runtime built by hand needs its timers to abort a run.
