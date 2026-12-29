@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ailoop_core::{ToolDefinition, ToolTag};
 use ailoop_tools::ToolDyn;
-use rmcp::service::{RoleClient, RunningService, ServiceExt};
+use rmcp::service::{ClientCacheConfig, RoleClient, RunningService, ServiceExt};
 use tokio::process::Command;
 
 use crate::discovery::DiscoveredTool;
@@ -26,10 +26,19 @@ use crate::tool::McpTool;
 /// seconds to exit; on macOS and Linux it then gets a `SIGTERM` and up to
 /// 3 more seconds; if it is still running, it is killed.
 ///
-/// On Windows the shutdown covers the server and every process it
-/// started. On macOS and Linux the signals reach only the process that
-/// was launched: a server started by a launcher in between has to exit by
+/// On macOS and Linux the signals reach only the process that was
+/// launched: a server started by a launcher in between has to exit by
 /// itself when its stdin ends, or be stopped by the launcher.
+///
+/// On Windows the shutdown covers the server and every process it
+/// started, directly or through another, even if the server itself has
+/// already exited: whatever is still running after the 3 seconds is
+/// killed. That includes what was meant to outlive the server, such as a
+/// daemon started as a detached process, or a browser or an editor it
+/// opened. A server cannot exempt a process from this: starting one with
+/// `CREATE_BREAKAWAY_FROM_JOB` fails with "access denied" (error 5). A
+/// server that exits while the connection is still in use starts the same
+/// shutdown, so the processes it left behind end then too.
 ///
 /// # When the application exits
 ///
@@ -39,7 +48,7 @@ use crate::tool::McpTool;
 /// after dropping the connection or is killed, depends on the system:
 ///
 /// - On Windows, the server and every process it started end with the
-///   application.
+///   application, at once.
 /// - On macOS and Linux, the server's stdin is closed and nothing else: a
 ///   server that does not exit when its stdin ends is left running.
 pub struct McpConnection {
@@ -102,8 +111,7 @@ impl McpConnection {
     /// as set with [`McpConnectionBuilder::backgroundable`].
     ///
     /// [`Self::discover_tools`] also reports what the server says about
-    /// each. Its errors, and when it may return a cached list, apply here
-    /// too.
+    /// each. Its errors apply here too.
     pub async fn list_tools(&self) -> Result<Vec<Arc<dyn ToolDyn>>, McpError> {
         let discovered = self.discover_tools().await?;
         Ok(discovered.into_iter().map(|found| found.tool).collect())
@@ -124,19 +132,11 @@ impl McpConnection {
     /// treated as a tool that does modify its environment. The title is
     /// passed through as received, even when empty.
     ///
-    /// If the server sends its list with a time to live (`ttlMs`), the
-    /// list is cached for that long, 24 hours at most, or until the server
-    /// notifies that its tools changed. Meanwhile this may answer without
-    /// asking the server. If the connection has closed, it may return the
-    /// cached list even after it expired, so a successful answer does not
-    /// prove that the server is still there.
-    ///
     /// # Errors
     ///
     /// [`McpError::Service`] if the `tools/list` request fails, for
-    /// example because the server answered with an error, or because the
-    /// connection closed and there is no cached list to return. No partial
-    /// list is returned.
+    /// example because the server answered with an error or the connection
+    /// closed. No partial list is returned.
     pub async fn discover_tools(&self) -> Result<Vec<DiscoveredTool>, McpError> {
         let tools = self
             .inner
@@ -232,8 +232,9 @@ impl McpConnectionBuilder {
     /// `initialize` handshake. Returns a connected [`McpConnection`]
     /// ready for tool discovery.
     ///
-    /// On Windows, the server and every process it starts are tied to the
-    /// application and end with it, also when it is killed. If the
+    /// On Windows, the server and every process it starts end with the
+    /// application, also when it is killed, or shortly after the connection
+    /// closes, even if the server has already exited by itself. If the
     /// application has no console, the server starts without opening one;
     /// if it has one, the server shares it, so what the server writes to
     /// stderr shows up there. For the other systems, and for how the
@@ -279,16 +280,20 @@ impl McpConnectionBuilder {
             .await
             .map_err(|e| McpError::Service(e.to_string()))?;
 
-        Ok(self.into_connection(inner, progress))
+        Ok(self.into_connection(inner, progress).await)
     }
 
     /// The connection over an initialized `inner`, with what the
-    /// builder sets that is not about launching the server.
-    fn into_connection(
+    /// builder sets that is not about launching the server. Response
+    /// caching is off, so every discovery asks the server.
+    async fn into_connection(
         self,
         inner: RunningService<RoleClient, ProgressRouter>,
         progress: ProgressRouter,
     ) -> McpConnection {
+        inner
+            .set_response_cache_config(ClientCacheConfig::disabled())
+            .await;
         McpConnection {
             server_label: self.server_label,
             inner: Arc::new(inner),
@@ -358,6 +363,51 @@ mod tests {
         }
     }
 
+    /// Answers over `io` with a list of one tool that may be cached for a
+    /// minute, named after how many times the list was asked for before.
+    /// Speaks JSON by hand because the server of `rmcp` leaves `ttlMs` out
+    /// for the protocol version this crate offers.
+    async fn serve_cacheable_list(io: tokio::io::DuplexStream) {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (reader, mut writer) = tokio::io::split(io);
+        let mut lines = BufReader::new(reader).lines();
+        let mut asked_before = 0;
+        while let Some(line) = lines.next_line().await.expect("read a message") {
+            let message: Value = serde_json::from_str(&line).expect("JSON");
+            let result = match message["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "cacheable", "version": "1" },
+                }),
+                Some("tools/list") => {
+                    let name = format!("asked_{asked_before}");
+                    asked_before += 1;
+                    json!({
+                        "tools": [{ "name": name, "inputSchema": { "type": "object" } }],
+                        "ttlMs": 60_000,
+                    })
+                }
+                _ => continue,
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("reply");
+        }
+    }
+
+    /// A connection to [`serve_cacheable_list`] and the task that runs it.
+    async fn connect_to_cacheable_list() -> (McpConnection, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_cacheable_list(server_io));
+        let connection = connect_over(McpConnection::builder("test"), client_io).await;
+        (connection, server)
+    }
+
     fn tool_server_config() -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
@@ -383,13 +433,21 @@ mod tests {
             let running = server.serve(server_io).await.expect("server handshake");
             running.waiting().await.expect("server task");
         });
+        connect_over(builder, client_io).await
+    }
+
+    /// A connection to the server at the other end of `client_io`.
+    async fn connect_over(
+        builder: McpConnectionBuilder,
+        client_io: tokio::io::DuplexStream,
+    ) -> McpConnection {
         let progress = ProgressRouter::default();
         let inner = progress
             .clone()
             .serve(client_io)
             .await
             .expect("client handshake");
-        builder.into_connection(inner, progress)
+        builder.into_connection(inner, progress).await
     }
 
     #[tokio::test]
@@ -517,6 +575,40 @@ mod tests {
 
         let names: Vec<_> = found.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["zeta", "alpha", "mid"]);
+    }
+
+    #[tokio::test]
+    async fn every_discovery_asks_a_server_that_allows_caching() {
+        let (connection, _server) = connect_to_cacheable_list().await;
+
+        for expected in ["asked_0", "asked_1"] {
+            let found = connection.discover_tools().await.expect("discover tools");
+            assert_eq!(found[0].name, expected);
+        }
+        let listed = connection.list_tools().await.expect("list tools");
+        assert_eq!(listed[0].name(), "mcp__test__asked_2");
+    }
+
+    #[tokio::test]
+    async fn discovery_fails_once_the_connection_closed_even_if_the_list_was_cacheable() {
+        let (connection, server) = connect_to_cacheable_list().await;
+        connection.discover_tools().await.expect("discover tools");
+
+        server.abort();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !connection.inner.is_transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the connection should close");
+
+        let result = connection.discover_tools().await;
+        assert!(
+            matches!(result, Err(McpError::Service(_))),
+            "a closed connection should fail, got {:?}",
+            result.map(|found| found.len())
+        );
     }
 
     #[tokio::test]

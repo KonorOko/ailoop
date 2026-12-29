@@ -363,9 +363,16 @@ and this project adheres to
 
 - `ailoop-mcp`: on Windows, the MCP server and every process it starts end
   with the application, also when it is killed; before, a server that did
-  not exit when its stdin closed was left running. An application without
-  a console no longer gets a console window when it starts a server. With
-  a console, the server shares it, as before.
+  not exit when its stdin closed was left running. Closing the connection
+  also ends every process the server started that is still running 3
+  seconds later, even if the server has already exited by itself and even
+  if the process is detached, such as a daemon or a browser it opened;
+  before, those survived. The server cannot exempt a process: starting one
+  with `CREATE_BREAKAWAY_FROM_JOB` now fails with "access denied" (error
+  5), where before it worked if the application's own job allowed it.
+- `ailoop-mcp`: on Windows, an application without a console no longer gets
+  a console window when it starts a server. With a console, the server
+  shares it, as before.
 - `ailoop-mcp`: on macOS and Linux, a server that is still running 3
   seconds after its stdin is closed gets a `SIGTERM` and up to 3 more
   seconds before it is killed. Before, it was killed after the first 3.
@@ -378,12 +385,6 @@ and this project adheres to
   `McpError::Service` when the server answers `initialize` with a protocol
   version `rmcp` does not know, such as `2024-10-07` or a draft. Before,
   it connected.
-- `ailoop-mcp`: with `rmcp` 3.17, a tool list the server sends with a
-  `ttlMs` is cached for that long, 24 hours at most, or until the server
-  sends `notifications/tools/list_changed`. Meanwhile `list_tools` and
-  `discover_tools` may answer without asking the server. If the
-  connection has closed they may return the cached list, even an expired
-  one, instead of an error.
 
 ### Migration
 

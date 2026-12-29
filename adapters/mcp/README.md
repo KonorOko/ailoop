@@ -33,6 +33,13 @@ are dropped. Then its stdin is closed, it gets up to 3 seconds to exit
 (on macOS and Linux, a `SIGTERM` and up to 3 more), and it is killed if
 it is still running. That needs the Tokio runtime to stay alive.
 
+On Windows the shutdown covers every process the server started, even
+if the server itself has already exited: what is still running after
+the 3 seconds is killed, also a daemon it left detached or a browser it
+opened.
+A server cannot exempt a process: `CREATE_BREAKAWAY_FROM_JOB` fails with
+"access denied".
+
 If the application exits before that, or is killed:
 
 - **Windows:** the server and every process it started end with the
