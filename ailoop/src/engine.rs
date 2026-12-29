@@ -87,8 +87,6 @@ fn build_abort_future(deadline: Deadline, cancellation: Option<CancellationToken
             }
         };
         let timer_fut = run_timeout(deadline);
-        // Cancel takes priority on simultaneous fire so callers can rely
-        // on `AbortReason::Cancelled` in a configured race.
         tokio::select! {
             biased;
             reason = cancel_fut => reason,
@@ -301,23 +299,17 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        // However the run ended, none of its calls can be cancelled now,
-        // and it takes no more background results.
         self.clear_calls();
         self.close_background();
         if !self.ended.load(Ordering::Relaxed) {
             self.tool_cancellation.cancel();
         }
-        // A run dropped before it handed `RunFinished` over is rolled
-        // back, even if its closing hooks had started.
         let committed =
             self.handed_over.load(Ordering::SeqCst) || self.errored.load(Ordering::Relaxed);
         if !committed && let Some(control) = &self.control {
             let taken = std::mem::take(self.taken.get_mut().unwrap_or_else(|e| e.into_inner()));
             control.restore(taken);
         }
-        // The background results it took are not put back: a rolled
-        // back run leaves them to the callback, as not delivered.
         let took = std::mem::take(
             self.took_results
                 .get_mut()
@@ -346,7 +338,6 @@ async fn fire_abort_hooks(
     let middlewares = guard.middlewares();
     let run_id = &guard.run_id;
     let finish_reason = FinishReason::Aborted(reason);
-    // Tools see the abort before any closing hook runs.
     guard.tool_cancellation.cancel();
     guard.finished(&finish_reason, &usage, &new_messages).await;
     run_finished_chunk(middlewares, run_id, finish_reason, usage, new_messages).await
@@ -408,7 +399,6 @@ async fn abort_step(
     let mut chunks = Vec::new();
     for call in unanswered {
         let (id, content, cancelled) = match call {
-            // Nothing to run: the answer given on resume stands.
             PendingCall::Decided {
                 id,
                 name,
@@ -434,8 +424,6 @@ async fn abort_step(
             }
             PendingCall::Rejected { id, content } => (id, content, false),
             PendingCall::Cancelled { id, content } => (id, content, true),
-            // Moved to the background: it keeps running, so it keeps
-            // its provisional result rather than "not run".
             PendingCall::Backgrounded { id, content } => {
                 let chunk =
                     StreamChunk::tool_backgrounded(run_id.clone(), step_id.clone(), id.clone());
@@ -471,7 +459,6 @@ async fn abort_step(
                 }
                 (call.call_id, content, cancelled)
             }
-            // Its chunk went out in the suspended run.
             PendingCall::Answered { id, content } => {
                 tools_result.push(UserBlock::tool_result(id, content));
                 continue;
@@ -482,9 +469,6 @@ async fn abort_step(
         tools_result.push(UserBlock::tool_result(id, content));
     }
     if !tools_result.is_empty() {
-        // Results in the order of the step's calls, which the paths
-        // above do not always produce (a deferred call answered after
-        // the batch's other calls).
         let order: Vec<&str> = run_msgs
             .context()
             .iter()
@@ -849,7 +833,6 @@ enum LedgerEntry {
 
 impl ResumeLedger {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LedgerEntry>> {
-        // One map call per operation, so a poisoned lock is consistent.
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1198,12 +1181,6 @@ fn run_engine<'a, M: CompletionModel>(
     usage_parent: Option<UsageSink>,
     ledger: Option<ResumeLedger>,
 ) -> EngineStream<'a, M::Error> {
-    // A resumed run starts by finishing the suspended step instead of
-    // asking the model; `resumed_from` lets observers correlate it.
-    // The run is committed once its `RunFinished` reaches the consumer,
-    // atomically with that delivery: a stream dropped any earlier, its
-    // closing hooks included, rolls the history back and puts the
-    // messages it took from its `RunControl` back in the queue.
     let handed_over = Arc::new(AtomicBool::new(false));
     if let RunContext::Managed(managed) = &mut context {
         managed.handed_over = handed_over.clone();
@@ -1219,42 +1196,20 @@ fn run_engine<'a, M: CompletionModel>(
         completed_len: 0,
     };
     let run_id = config.run_id.clone().unwrap_or_default();
-    // Snapshot the catalog + active set once at run start. Per-turn
-    // `req.tools` and per-dispatch `ToolContext`s are built from these
-    // shared handles, so any mutation a tool makes via
-    // `ctx.tools().activate(...)` is visible on the next turn without
-    // touching the underlying `ToolRegistry`.
     let catalog = tools.catalog_arc();
     let active_snapshot = tools.snapshot_active();
-    // The token every per-dispatch `ToolContext` gets: a child of
-    // `RunConfig.cancellation` (or a fresh token when there is none),
-    // so the caller cancelling reaches the tools, and the run can
-    // cancel it on any abort (timeout, `Terminate`, a dropped stream)
-    // without touching the caller's token. Built once outside the
-    // loop and cloned per dispatch so every tool sees the same handle.
     let tool_cancellation = config
         .cancellation
         .as_ref()
         .map(CancellationToken::child_token)
         .unwrap_or_default();
-    // Usage tools report through `ToolContext::report_usage` (e.g. a
-    // sub-agent's child run). Reports land here the moment they are
-    // made, so an abort that drops a tool mid-call still counts what
-    // it already spent. When this run is itself a sub-agent, the sink
-    // forwards into the parent's, and so on up to the outermost run.
     let delegated = match &usage_parent {
         Some(parent) => UsageSink::forwarding_to(parent.clone()),
         None => UsageSink::new(),
     };
     let stream = try_stream! {
-        // The abort future resolves with a textual reason when either
-        // the timeout elapses or the cancellation token fires; until
-        // then it is `pending`, so wrapping any await with
-        // `race_abort(_, &mut abort_fut)` is a no-op on the happy path.
         let deadline: Deadline = config.timeout.map(|d| (tokio::time::Instant::now() + d, d));
         let mut abort_fut: AbortFuture = build_abort_future(deadline, config.cancellation.clone());
-        // Fires `on_run_dropped` if the caller drops the stream before
-        // every middleware got its closing hook.
         let guard = RunGuard::new(
             config.middlewares.clone(),
             run_id.clone(),
@@ -1264,10 +1219,6 @@ fn run_engine<'a, M: CompletionModel>(
             config.background.clone(),
             StoppedResults::new(catalog.clone(), config.stopped_result.clone()),
         );
-        // Progress tools report while they run, `(call_id, update)`.
-        // Bounded and fed with `try_send`, so a chatty tool never blocks
-        // and never grows memory: past `PROGRESS_BUFFER` updates are
-        // dropped. Drained into `ToolProgress` chunks while a batch runs.
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::channel::<(String, ToolProgress)>(PROGRESS_BUFFER);
 
@@ -1307,23 +1258,11 @@ fn run_engine<'a, M: CompletionModel>(
 
         let mut iteration = 0;
         let mut finish_reason = FinishReason::EndTurn;
-        // Spend of this run's own turns and compactions. The run total adds
-        // `delegated` (tool reports) wherever `RunFinished` is built.
         let mut usage_run = Usage::default();
-        // Cleared for the rest of the run once a proactive compaction
-        // fails to bring the history under budget: with the built-in
-        // strategies only turns before this run's kickoff can be
-        // dropped, so trying again every iteration would just repeat
-        // the work (and, with `SummarizeStrategy`, a model call).
         let mut proactive_compaction = run_msgs
             .managed()
             .is_some_and(|m| m.options.compact_between_iterations);
 
-        // The pre-run compaction, whatever `compact_between_iterations`
-        // says. A resumed run skips it: its history ends on the suspended
-        // step's tool calls. Unlike the best-effort compaction below, a
-        // failure here ends the run, `NotEnoughHistory` included, and a
-        // success is kept even if the run later fails.
         if resuming.is_none() && let Some(managed) = run_msgs.managed() {
             let outcome = match race_abort(compact(managed.history, false, &mut usage_run, usage_parent.as_ref()), &mut abort_fut).await {
                 Ok(outcome) => outcome,
@@ -1348,10 +1287,6 @@ fn run_engine<'a, M: CompletionModel>(
 
         loop {
             if iteration >= config.max_iterations {
-                // Every previous iteration pushed its tool results before
-                // looping, so the run's messages have no dangling tool_use;
-                // a resumed run stopped before its first step closes the
-                // suspended one.
                 let chunks = abort_before_step(
                     &guard, resuming.take(), AbortReason::MaxIterations(config.max_iterations),
                     usage_run + delegated.total(), &mut run_msgs, ledger.as_ref(),
@@ -1360,7 +1295,6 @@ fn run_engine<'a, M: CompletionModel>(
                 return;
             }
 
-            // Iteration 0 is covered by the pre-run compaction above.
             if iteration > 0 && proactive_compaction {
                 let managed = run_msgs.managed().expect("proactive compaction implies a managed history");
                 let outcome = match race_abort(compact(managed.history, false, &mut usage_run, usage_parent.as_ref()), &mut abort_fut).await {
@@ -1382,8 +1316,6 @@ fn run_engine<'a, M: CompletionModel>(
                         }
                         yield history_compacted_chunk(&config.middlewares, &run_id, report).await;
                     }
-                    // Best effort: nothing to drop yet. The overflow
-                    // recovery below is the safety net.
                     Err(CompactionError::NotEnoughHistory) => proactive_compaction = false,
                     Err(e) => bail_with_hooks!(Err::<(), _>(EngineError::Context(e)), &guard, usage_run + delegated.total(), run_msgs)?,
                 }
@@ -1400,23 +1332,11 @@ fn run_engine<'a, M: CompletionModel>(
             let mut reasoning_buf = String::new();
 
             let mut tool_calls = Vec::new();
-            // Every call of the step in the model's order, with its
-            // original arguments: what a suspension records.
             let mut step_calls: Vec<(String, String, Value)> = Vec::new();
-            // Each call's own token, a child of the run's, so
-            // `RunControl::cancel_tool` stops one call without touching
-            // its siblings. A call is registered from its
-            // `ToolCallStarted` on, while the turn still streams.
             let mut call_tokens: HashMap<String, CancellationToken> = HashMap::new();
-            // Set only in the resumed step: what becomes of its calls.
             let record = if resuming.is_some() { ledger.clone() } else { None };
 
             if let Some(resume) = resuming.take() {
-                // Finishing a suspended step: its assistant message is
-                // already in the history, so there is no request. Its
-                // calls go through the dispatch below as recorded:
-                // answered ones keep their result, deferred ones carry
-                // their decision, waiting ones take their gates.
                 finish_reason = FinishReason::ToolUse;
                 let Resume { suspension, mut decisions, .. } = resume;
                 for call in suspension.calls {
@@ -1425,7 +1345,6 @@ fn run_engine<'a, M: CompletionModel>(
                     tool_calls.push(match state {
                         CallState::Answered { content } => PendingCall::Answered { id, content },
                         CallState::Deferred { .. } => {
-                            // `Resume::new` checked every deferred call has one.
                             let decision = decisions
                                 .remove(&id)
                                 .unwrap_or_else(|| ResumeDecision::deny("no decision was given"));
@@ -1435,19 +1354,11 @@ fn run_engine<'a, M: CompletionModel>(
                     });
                 }
             } else {
-
-            // At most one overflow recovery per iteration: the request
-            // is rebuilt from the compacted context and every
-            // `on_chat_request` runs again for the same `step_id`.
             let mut overflow_recovered = false;
             let mut adapter_stream = loop {
                 let mut req = ChatRequest::new(run_msgs.context().to_vec(), config.max_tokens);
-                // Re-read the active set fresh each turn — a tool from the
-                // previous step may have called `ctx.tools().activate(...)`
-                // and that change must reach the model on this turn.
                 req.tools = Some({
-                    // Poisoning only means another thread panicked
-                    // mid-update; the set itself is still consistent.
+                    // A poisoned lock still holds a consistent set: each update is one call.
                     let active = active_snapshot.lock().unwrap_or_else(|e| e.into_inner());
                     catalog
                         .iter()
@@ -1519,8 +1430,6 @@ fn run_engine<'a, M: CompletionModel>(
                     Ok(Some((report, true))) => {
                         yield history_compacted_chunk(&config.middlewares, &run_id, report).await;
                     }
-                    // Nothing the strategy can drop, or dropping it did
-                    // not shrink the prompt: resending would fail again.
                     Ok(_) | Err(CompactionError::NotEnoughHistory) => {
                         bail_with_hooks!(Err::<(), _>(EngineError::ContextOverflow(error)), &guard, usage_run + delegated.total(), run_msgs)?;
                     }
@@ -1532,12 +1441,6 @@ fn run_engine<'a, M: CompletionModel>(
                 let next = match race_abort(adapter_stream.next(), &mut abort_fut).await {
                     Ok(n) => n,
                     Err(reason) => {
-                        // Preserve any complete blocks the assistant has
-                        // produced before the abort so history stays
-                        // consistent — only blocks closed by their `*End`
-                        // chunk are in `assistant_blocks`, partial tool
-                        // calls (start without end) are not. The finished
-                        // calls never ran, so `abort_step` answers them.
                         if !text_buf.is_empty() {
                             assistant_blocks.push(AssistantBlock::text(text_buf));
                         }
@@ -1558,11 +1461,6 @@ fn run_engine<'a, M: CompletionModel>(
                 };
                 let chunk = bail_with_hooks!(chunk.map_err(EngineError::Model), &guard, usage_run + delegated.total(), run_msgs)?;
 
-                // Mutating phase first: every `_mut` runs before any
-                // observer, so the engine itself, the assistant-history
-                // builder below, and the stream consumer all see the
-                // same fully-mutated chunk. See the trait doc on
-                // `on_chunk_mut` for the contract.
                 let mut chunk = chunk;
                 for mw in &config.middlewares {
                     mw.on_chunk_mut(&mut chunk).await;
@@ -1596,8 +1494,6 @@ fn run_engine<'a, M: CompletionModel>(
                         tool_calls.push(PendingCall::Run { id: id.clone(), name: name.clone(), args: args.clone() })
                     },
                     StreamChunk::ToolCallMalformed { call_id: id, name, raw, error } => {
-                        // Providers require an object input on replay; the
-                        // raw text travels back in the error result instead.
                         assistant_blocks.push(AssistantBlock::tool_call(
                             id.clone(), name.clone(), Value::Object(Default::default()),
                         ));
@@ -1608,9 +1504,6 @@ fn run_engine<'a, M: CompletionModel>(
                         })
                     },
                     StreamChunk::ReasoningFinished { signature } => {
-                        // Reasoning blocks must keep their original position
-                        // relative to text and tool_use; flush any pending
-                        // text first so order on replay matches the wire.
                         if !text_buf.is_empty() {
                             assistant_blocks.push(AssistantBlock::text(std::mem::take(&mut text_buf)));
                         }
@@ -1630,9 +1523,6 @@ fn run_engine<'a, M: CompletionModel>(
                     StreamChunk::TurnFinished { reason, usage, .. } => {
                         finish_reason = reason.clone();
                         usage_run += *usage;
-                        // Forward this run's own spend to an enclosing
-                        // run (sub-agent) as it happens, so it counts
-                        // there even if this run is later dropped.
                         if let Some(parent) = &usage_parent {
                             parent.report(*usage);
                         }
@@ -1654,35 +1544,6 @@ fn run_engine<'a, M: CompletionModel>(
             }
             }
 
-            // Calls go through in batches, in the model's order. With
-            // `tool_concurrency` above 1, a run of consecutive calls to
-            // `concurrency_safe` tools forms one batch; any other call is
-            // a batch of its own. For each batch:
-            //
-            // 1. gates, one call at a time in the model's order (active
-            //    set, `cancel_tool`, `before` hooks, the tool decision),
-            //    so approvals, `AntiLoop` and `MaxToolCalls` see the same
-            //    sequence they would without concurrency;
-            // 2. the calls that passed run together, up to
-            //    `tool_concurrency` at once;
-            // 3. `after` hooks and `ToolResult` chunks, in the model's
-            //    order, once the whole batch is done.
-            //
-            // With the default of 1 every batch holds one call, which is
-            // plain sequential execution. On abort every call is
-            // answered: completed batches keep their results, and in the
-            // batch in flight `abort_step` runs the `after` hooks of each
-            // call that has a result, within a deadline, and answers the
-            // others with an error. So no result skips a transform like
-            // `Sanitize`.
-            //
-            // Every call of the step that can still run stays registered
-            // (and one the turn did not announce, such as a call of a
-            // resumed step, is registered now), so a call still waiting
-            // its turn can be cancelled too. A call that cannot run
-            // (malformed, or started but never finished) is dropped.
-            // Each is unregistered once it has its result, and the
-            // `RunGuard` clears what is left when the run ends.
             let runnable: HashSet<String> = tool_calls
                 .iter()
                 .filter_map(|call| match call {
@@ -3844,5 +3705,37 @@ mod tests {
         token.cancel();
         assert_eq!((&mut fut).await, AbortReason::Timeout(d));
         assert_eq!((&mut fut).now_or_never(), Some(AbortReason::Timeout(d)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abort_future_prefers_cancellation_over_an_elapsed_deadline() {
+        let d = Duration::from_secs(5);
+        let token = CancellationToken::new();
+        let deadline = Some((tokio::time::Instant::now(), d));
+        tokio::time::advance(d).await;
+        token.cancel();
+        let fut = build_abort_future(deadline, Some(token));
+        assert_eq!(fut.now_or_never(), Some(AbortReason::Cancelled));
+    }
+
+    #[test]
+    fn resume_ledger_keeps_working_after_its_lock_is_poisoned() {
+        let ledger = ResumeLedger::default();
+        let held = ledger.clone();
+        let poisoner = std::thread::spawn(move || {
+            let _guard = held.0.lock().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(poisoner.join().is_err());
+        assert!(ledger.0.is_poisoned());
+
+        ledger.started("t1");
+        ledger.answered("t1", ToolResultContent::text("sunny"));
+        let call = SuspendedCall::new("t1", "gone", json!({}), CallState::Waiting);
+        let suspension = Suspension::new(RunId::default(), StepId::new(), vec![call]);
+        let applied = ledger.apply(suspension, &StoppedResults::new(Arc::default(), None));
+
+        let content = ToolResultContent::text("sunny");
+        assert_eq!(applied.calls[0].state, CallState::Answered { content });
     }
 }
