@@ -21,7 +21,8 @@ destructures `StreamChunk::TurnFinished`, that matches Anthropic's
 `Minimal` and `Budget(n)` send, that passes a huge `timeout` such as
 `Duration::MAX` to mean "no limit", that aborts runs on a Tokio runtime
 without timers, that connects to an MCP server with a protocol version
-`rmcp` does not know, or that uses Azure OpenAI. The MSRV is still 1.88.
+`rmcp` does not know, or that uses Azure OpenAI. A project that stays on
+1.0.0-rc.7 has to pin every `ailoop` crate. The MSRV is still 1.88.
 Every entry describes the change against 1.0.0-rc.7; the Migration
 section at the end has the before/after snippets.
 
@@ -99,7 +100,10 @@ section at the end has the before/after snippets.
     `ModelCapabilities::new`. Nothing is inferred from the model's name.
   - `OpenAIError` implements `ProviderError::kind()`. A connection
     failure is `Network`, and `OpenAIClient::is_local()` tells a local
-    server that is not running apart from a missing network. Quota and
+    server that is not running apart from a missing network. A failed
+    connection to a local or private address (`OpenAIError::Unreachable`
+    with `local: true`) is `Permanent`, so `RetryingModel` does not retry
+    it; to any other address it is transient. Quota and
     credit errors (OpenAI's `insufficient_quota`, OpenRouter's 402) are
     `QuotaExhausted`, and "does not support images/tools" is
     `Unsupported(Capability)`. The retry delay comes from `Retryable`,
@@ -291,7 +295,30 @@ section at the end has the before/after snippets.
     `OpenAIError::Api`, with up to 2000 characters of the body as
     `message`.
   - A stream cut off early fails with `OpenAIError::Interrupted`, which
-    is retryable, instead of ending in `TurnFinished`.
+    is retryable. Before, one that just ended gave `TurnFinished`, and one
+    whose connection failed gave `AzureOpenAIError::Sse`, which was
+    permanent.
+  - Visible reasoning is no longer ignored: `reasoning_content` in a delta
+    arrives as `ReasoningDelta` and `ReasoningFinished`, and
+    `new_messages`, and so the history, gains a `Reasoning` block. It is
+    still not sent back to the server.
+  - A turn with tool calls that the server closes with
+    `finish_reason: "stop"` ends in `FinishReason::ToolUse`; before, in
+    `EndTurn`.
+  - A tool call still open when `[DONE]` arrives without a
+    `finish_reason` gets its `ToolCallFinished`, and the turn ends in
+    `ToolUse`. Before, the call was never closed and the turn ended in
+    `EndTurn`.
+  - A failed connection to a local or private address, such as a gateway
+    on the internal network, is `OpenAIError::Unreachable { local: true,
+    .. }` and `Permanent`, so `RetryingModel` no longer retries it.
+    Before, it was transient, as it still is for any other address.
+  - The errors' `Display` texts change: `Azure OpenAI API error (…)` is
+    `API error (…)`, `Azure OpenAI error event (…)` is `error event in
+    stream (…)`, `missing required configuration: …` is `invalid
+    configuration: …`, `malformed event payload: …` is `malformed
+    payload: …`, and a failed connection is `could not reach {url}: …`
+    instead of `HTTP request failed: …`.
   - The output limit is sent as `max_completion_tokens`, which Azure
     documents as replacing the deprecated `max_tokens`. Go back with
     `max_tokens_field(MaxTokensField::MaxTokens)`.
@@ -304,7 +331,10 @@ section at the end has the before/after snippets.
 - `ailoop-azure-openai` is removed from the workspace. Azure OpenAI is
   now `OpenAIClient::azure` in `ailoop-openai`; see the migration notes
   below. Version `1.0.0-rc.7` of `ailoop-azure-openai` stays on
-  crates.io.
+  crates.io, but it stops compiling (`E0063`, a missing `model` field)
+  once cargo resolves its `ailoop-core` to 1.0.0-rc.8, which its
+  requirement accepts, so staying on it takes pinning every `ailoop`
+  crate (see "Migration" below).
 
 ### Changed
 
@@ -605,6 +635,37 @@ section at the end has the before/after snippets.
   A request with images or tools that the deployment does not support,
   which used to be `InvalidRequest` or `Other`, is `UnsupportedImages` or
   `UnsupportedTools`, with the kind `Unsupported(Capability)`.
+
+  The table holds when the HTTP status agrees with the code. Otherwise a
+  401, 403, 404, 413, 429 or 5xx wins over the code: a 401 with
+  `PermissionDenied` is `Authentication`, and a 404 with `BadRequest` is
+  `NotFound`. Only an exhausted quota, a context overflow and unsupported
+  images or tools are recognised before the status. An error that arrives
+  mid-stream has no status, so one the adapter does not recognise is
+  `Other` and is retried. That includes `code: "NotFound"` and an error
+  with only `type: "invalid_request_error"`, which used to be permanent.
+
+- To stay on 1.0.0-rc.7, with or without `ailoop-azure-openai`, keep your
+  `Cargo.lock` or pin every `ailoop` crate it resolves, the transitive
+  ones too. The published crates ask for `ailoop-core = "1.0.0-rc.7"`,
+  which also accepts 1.0.0-rc.8, so with a new resolution or a `cargo
+  update` they stop compiling (`E0063` or `E0027`, a missing `model`
+  field), even when `ailoop` itself is pinned. Pin `ailoop-anthropic` and
+  `ailoop-mcp` the same way if you use them:
+
+  ```toml
+  # Before
+  ailoop = "1.0.0-rc.7"
+  ailoop-azure-openai = "1.0.0-rc.7"
+  # After
+  ailoop = "=1.0.0-rc.7"
+  ailoop-azure-openai = "=1.0.0-rc.7"
+  ailoop-core = "=1.0.0-rc.7"
+  ailoop-derive = "=1.0.0-rc.7"
+  ailoop-history = "=1.0.0-rc.7"
+  ailoop-prompts = "=1.0.0-rc.7"
+  ailoop-tools = "=1.0.0-rc.7"
+  ```
 
 ## [1.0.0-rc.7] — 2026-11-04
 
