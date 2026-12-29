@@ -431,7 +431,7 @@ impl RunControl {
                     // The engine may have stopped waiting already (its
                     // future dropped); its `release_background` then
                     // finds the call moved and leaves it running.
-                    let _ = moved.send(());
+                    moved.send(()).ok();
                     true
                 }
                 None => false,
