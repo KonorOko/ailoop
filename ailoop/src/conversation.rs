@@ -739,8 +739,6 @@ where
             .unwrap_or_else(|| self.background.clone());
         config.tool_concurrency = self.tool_concurrency;
         config.stopped_result = self.stopped_result.clone();
-        // A resumed run takes the suspension; the stream puts it back if
-        // the run fails or is dropped, since the history is rolled back.
         let restore = resume.as_ref().map(|r| r.suspension.clone());
         let resumed = resume
             .as_ref()
@@ -1475,9 +1473,6 @@ impl<M: CompletionModel> ConversationBuilder<M> {
 
         let mut middlewares: Vec<Arc<dyn ChatMiddleware>> = Vec::new();
 
-        // Internal: applies builder-supplied per-request defaults at
-        // the head of the chain, so user middlewares run after and can
-        // override unconditionally. Skipped when no defaults are set.
         if self.request_defaults.has_overrides() {
             middlewares.push(Arc::new(RequestDefaultsMiddleware {
                 defaults: self.request_defaults,
@@ -1495,17 +1490,11 @@ impl<M: CompletionModel> ConversationBuilder<M> {
 
         let mut tools = self.tools;
         if let Some(capabilities) = self.capabilities {
-            // Unregister, not just deactivate: a filtered tool must not
-            // be reachable by name, by `initial_active_tools`, or by a
-            // handler's `ctx.tools().activate(...)`.
             tools.retain_by_tags(&capabilities);
         }
         if let Some(initial_active) = self.initial_active {
             tools.deactivate_all();
             for name in initial_active {
-                // Names outside the (capability-filtered) catalog are
-                // skipped so that `initial_active_tools` composes
-                // cleanly with `capabilities`.
                 match tools.activate(&name) {
                     Ok(()) | Err(ToolRegistryError::NotFound(_)) => {}
                     Err(e) => return Err(e.into()),
@@ -1514,10 +1503,6 @@ impl<M: CompletionModel> ConversationBuilder<M> {
         }
 
         if let Some(spec) = self.approval {
-            // Resolve over the whole catalog, not just the initial
-            // active set: deferred tools can be activated mid-run via
-            // `ctx.tools().activate(...)` and must still hit the gate
-            // (and carry their tags when they do).
             let tool_tags: HashMap<String, Arc<[ToolTag]>> = tools
                 .all_tools()
                 .map(|tool| {
@@ -1924,11 +1909,6 @@ mod tests {
             .build()
             .expect("builder should succeed");
 
-        // Pre-seed enough history to overflow `max_tokens=460`
-        // (CharTokenizer = len()/4) so `compact_if_needed` fires on
-        // `stream`. The 460 budget is explicitly low so this test runs
-        // quickly; production defaults are much higher (see
-        // `DEFAULT_HISTORY_MAX_TOKENS`).
         let big = "x".repeat(200);
         for _ in 0..15 {
             chat.history.add_message(Message::user(big.clone()));
@@ -1965,11 +1945,6 @@ mod tests {
             .build()
             .expect("builder should succeed");
 
-        // 460 (CharTokenizer = len()/4) is a deliberately low budget
-        // for this test. Stuff enough text to overshoot it so the call
-        // to `stream` triggers compaction. Pre-seed messages directly
-        // into the private history field; we want compaction to fire
-        // on the call we observe, not on `add_message`.
         let big = "x".repeat(200);
         for _ in 0..15 {
             chat.history.add_message(Message::user(big.clone()));
@@ -2007,7 +1982,6 @@ mod tests {
         };
         assert_eq!(compacted_run_id, started_run_id);
 
-        // Every subsequent engine-emitted chunk must carry the same RunId.
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.unwrap();
             match &chunk {
@@ -2041,8 +2015,6 @@ mod tests {
     }
 
     fn big_turns() -> Vec<Message> {
-        // ~300 tokens under CharTokenizer (len()/4): fits in 2_000 but
-        // not in 2_000 - 1_800.
         let big = "x".repeat(200);
         (0..3)
             .flat_map(|_| {
@@ -2087,17 +2059,6 @@ mod tests {
             );
         }
     }
-
-    // ---- request_defaults / per-request controls ----
-    //
-    // These exercise the builder shortcuts (`temperature`, `top_p`,
-    // `top_k`, `stop_sequences`, `tool_choice`,
-    // `parallel_tool_use`, `max_tokens`, `additional_params`)
-    // and the `request_defaults` closure escape hatch. The shape is the
-    // same in each test: drive a one-turn `ScriptedModel` through
-    // `Conversation::run`, with a `RecordingMiddleware` registered last
-    // so it captures the final `ChatRequest` after every other
-    // middleware has run.
 
     use ailoop_core::testing::ScriptedModel;
     use ailoop_core::{FinishReason, RunId, RunStartInfo, StepInfo, ToolChoice, Usage};
@@ -2207,7 +2168,7 @@ mod tests {
         assert_eq!(rec.tool_choice, None);
         assert_eq!(rec.parallel_tool_use, None);
         assert_eq!(rec.reasoning_effort, None);
-        assert_eq!(rec.max_tokens, 4096); // RunConfig::default().max_tokens
+        assert_eq!(rec.max_tokens, 4096);
         assert_eq!(rec.additional_params, None);
     }
 
@@ -2298,7 +2259,6 @@ mod tests {
             }))
             .build()
             .expect("builder should succeed");
-        // JsonTracer + RecordingMiddleware + SystemPromptMiddleware.
         assert_eq!(chat.middlewares.len(), 3);
 
         chat.run("hi").await.expect("run should succeed");
@@ -2380,7 +2340,6 @@ mod tests {
             }
         }
 
-        // First conversation: one turn, then snapshot.
         let model = ScriptedModel::new([vec![
             StreamChunk::TextDelta {
                 delta: "first reply".into(),
@@ -2405,14 +2364,10 @@ mod tests {
         );
         assert_eq!(snapshot.pinned, vec![false, false]);
 
-        // Snapshots round-trip through JSON unchanged.
         let json = serde_json::to_string(&snapshot).expect("serialize");
         let restored: ConversationSnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored, snapshot);
 
-        // Resume into a fresh conversation with a brand new model and a
-        // recording middleware. The next turn must replay the pre-snapshot
-        // history.
         let captures = Arc::new(Mutex::new(Vec::new()));
         let resumed_model = ScriptedModel::new([vec![
             StreamChunk::TextDelta {
@@ -2462,13 +2417,6 @@ mod tests {
             other => panic!("expected user message, got {other:?}"),
         }
     }
-
-    // ---- RunOptions ----
-    //
-    // These exercise the per-call overrides exposed via
-    // `stream_with_options` / `run_with_options`: caller-supplied
-    // `RunId`, `max_iterations` reaching the engine, and an external
-    // `CancellationToken` aborting the run.
 
     /// A caller-supplied `RunId` rides through to the outcome — useful
     /// for correlating an ailoop run with an outer trace id.
@@ -2682,14 +2630,6 @@ mod tests {
         assert!(resumed.history.is_pinned(0));
         assert!(!resumed.history.is_pinned(1));
     }
-
-    // ---- Kickoff input forms (`impl Into<Message>`) ----
-    //
-    // The four kickoff entry points (`run`, `run_with_options`,
-    // `stream`, `stream_with_options`) accept anything that converts
-    // into a `Message`. These tests pin the conversions exposed via
-    // the `From` impls on `Message`, plus the `Message::user_with_blocks`
-    // constructor used to assemble multimodal turns.
 
     /// `&str` kickoff (the legacy shape) lands in history as a single
     /// text block — same as before the kickoff signatures opened up to
