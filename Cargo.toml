@@ -29,15 +29,15 @@ repository = "https://github.com/KonorOko/ailoop"
 homepage = "https://github.com/KonorOko/ailoop"
 
 [workspace.dependencies]
-ailoop = { path = "ailoop", version = "1.0.0-rc.8" }
-ailoop-core = { path = "ailoop-core", version = "1.0.0-rc.8" }
-ailoop-prompts = { path = "ailoop-prompts", version = "1.0.0-rc.8" }
-ailoop-history = { path = "ailoop-history", version = "1.0.0-rc.8" }
-ailoop-tools = { path = "ailoop-tools", version = "1.0.0-rc.8" }
-ailoop-anthropic = { path = "adapters/anthropic", version = "1.0.0-rc.8" }
-ailoop-openai = { path = "adapters/openai", version = "1.0.0-rc.8" }
-ailoop-derive = { path = "ailoop-derive", version = "1.0.0-rc.8" }
-ailoop-mcp = { path = "adapters/mcp", version = "1.0.0-rc.8" }
+ailoop = { path = "ailoop", version = "=1.0.0-rc.8" }
+ailoop-core = { path = "ailoop-core", version = "=1.0.0-rc.8" }
+ailoop-prompts = { path = "ailoop-prompts", version = "=1.0.0-rc.8" }
+ailoop-history = { path = "ailoop-history", version = "=1.0.0-rc.8" }
+ailoop-tools = { path = "ailoop-tools", version = "=1.0.0-rc.8" }
+ailoop-anthropic = { path = "adapters/anthropic", version = "=1.0.0-rc.8" }
+ailoop-openai = { path = "adapters/openai", version = "=1.0.0-rc.8" }
+ailoop-derive = { path = "ailoop-derive", version = "=1.0.0-rc.8" }
+ailoop-mcp = { path = "adapters/mcp", version = "=1.0.0-rc.8" }
 
 async-trait = "0.1.89"
 async-stream = "0.3.6"

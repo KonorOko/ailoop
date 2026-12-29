@@ -406,6 +406,11 @@ section at the end has the before/after snippets.
   `invalid configuration: {0}` (was `missing required configuration: {0}`),
   and that of `AnthropicError::Json` is `malformed payload: {0}` (was
   `malformed event payload: {0}`).
+- The `ailoop*` crates ask for each other at the exact version
+  (`=1.0.0-rc.8`), so a project that pins `ailoop` no longer gets a later
+  `ailoop-core` that does not compile with it, and all the `ailoop*` crates
+  of a project have to be the same version. Before, the requirement on one
+  release candidate accepted any later one.
 
 ### Fixed
 
