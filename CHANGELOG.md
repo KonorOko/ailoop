@@ -18,7 +18,8 @@ which is removed. The breaking changes affect code that builds or fully
 destructures `StreamChunk::TurnFinished`, that matches Anthropic's
 `"refusal"` stop reason or its exhausted-credit error, that sends a
 `ReasoningEffort` to an Anthropic model under an alias or relies on what
-`Minimal` and `Budget(n)` send, that aborts runs on a Tokio runtime
+`Minimal` and `Budget(n)` send, that passes a huge `timeout` such as
+`Duration::MAX` to mean "no limit", that aborts runs on a Tokio runtime
 without timers, that connects to an MCP server with a protocol version
 `rmcp` does not know, or that uses Azure OpenAI. The MSRV is still 1.88.
 Every entry describes the change against 1.0.0-rc.7; the Migration
@@ -62,11 +63,10 @@ section at the end has the before/after snippets.
   real adapter classifies the kind: `network`, `rate_limited`,
   `unavailable` and `interrupted` are transient, with an optional
   `:<ms>` delay in milliseconds, and the rest are permanent.
-  `ScriptedError::of(kind, Option<Duration>)` writes the marker. The
-  older `permanent`, `transient[:<ms>]` and `context_overflow` anywhere
-  in the message still work.
-  A message that starts with one of the new markers used to be permanent
-  and is now classified by it.
+  `ScriptedError::of(kind, Option<Duration>)` writes the marker. In a
+  message that does not start with a marker, the older `permanent`,
+  `transient[:<ms>]` and `context_overflow` still work anywhere; one that
+  does is classified by the marker alone (see "Changed" below).
 - New crate `ailoop-openai`: a Chat Completions adapter for OpenAI,
   Azure OpenAI and the servers that speak the same API, such as
   OpenRouter, Ollama, LM Studio, vLLM and llama.cpp. It streams text,
@@ -265,10 +265,18 @@ section at the end has the before/after snippets.
   message (on an `invalid_request_error`, a `permission_error` or an
   unknown type). Its kind is `QuotaExhausted` and it is `Permanent`;
   before, it was a plain `InvalidRequest`, `Permission` or `Other`.
-- Aborting a run whose step keeps tool results needs the Tokio runtime's
-  timers (`enable_time`), also without a `timeout`, because the `after`
-  hooks of those results now run under a deadline (see "Changed" below).
-  On a runtime built without them, that abort panics.
+- A `timeout` too large to add to the current time, such as
+  `Duration::MAX`, panics with `overflow when adding duration to instant`
+  when the run's stream is first polled. Before, it worked as "no limit".
+  This applies to `RunOptions::timeout`, `RunConfig::timeout` and the
+  `timeout` a `SubAgentTool` gives its child runs
+  (`SubAgentConfig::timeout`). Leave `timeout` unset for no limit.
+- Aborting a run can need the Tokio runtime's timers (`enable_time`), also
+  without a `timeout`: when results still have `after` hooks to run, those
+  hooks now run under a deadline (see "Changed" below). On a runtime built
+  without timers, such an abort can panic, for example when a middleware
+  is set and one call of a concurrent batch had already returned. An
+  abort with no `after` hooks left to run does not need them.
 - `ailoop-mcp`: `connect` fails with `McpError::Service` when the server
   answers `initialize` with a protocol version `rmcp` does not know, such
   as `2024-10-07` or a draft. Before, it connected.
@@ -300,9 +308,20 @@ section at the end has the before/after snippets.
 
 ### Changed
 
-- A run cancelled (or timed out) during a step that would suspend now
-  ends as aborted instead of suspended: the step's deferred and pending
-  calls get the abort's `not run` text.
+- `ScriptedError`: a message that starts with a marker (see "Added" above)
+  is classified by it, whatever the rest says. Before, only `permanent`,
+  `transient[:<ms>]` and `context_overflow` counted, anywhere in the
+  message. So `"network"` and `"network: permanent failure"` were
+  permanent and are now transient, `"auth: transient"`,
+  `"other: transient:5"` and `"context_overflow: transient"` were
+  transient and are now permanent, and `"auth: context_overflow"` is no
+  longer a context overflow.
+- A run cancelled (or timed out) once the batch with a deferred call has
+  finished, but before the run suspends, now ends as aborted instead of
+  suspended: the step's deferred and pending calls get the abort's
+  `not run` text. This happens, for example, when the run is cancelled on
+  receiving the `ToolResult` of another call of that batch. Cancelling
+  earlier, such as inside the hook that defers, already aborted the run.
 - The results an aborted step keeps go through their
   `on_after_tool_call_mut` and `on_after_tool_call` hooks, once each and
   in the model's order, before they reach the history and the
@@ -396,8 +415,11 @@ section at the end has the before/after snippets.
   gets its `StreamChunk::ToolResult` too, so each call of a step gets
   exactly one.
 - Cancelling the run is no longer taken for `RunControl::cancel_tool`
-  when it lands at the end of a call's `before` hooks: the call gets the
-  abort text and its `ToolResult` has `cancelled = false`.
+  when it lands after a call's result and before the next call's turn, for
+  example on receiving that `ToolResult`. The next call read `Tool not
+  run: cancelled by the caller`; now it gets the abort text, `Tool not
+  run: the run was aborted ({reason})`, and its `ToolResult` has
+  `cancelled = false`.
 - A `backgroundable` tool that cancels its own token
   (`ToolContext::cancellation`) without having been moved to the
   background is now recorded as cancelled while it ran: the model reads
@@ -416,6 +438,10 @@ section at the end has the before/after snippets.
   `progressToken` the adapter chose was overwritten before the request was
   sent, so every `ToolProgress` of an MCP tool was dropped without a
   warning. The adapter now uses the token that is actually sent.
+- `#[ailoop_tool]` compiles in a crate with `#![forbid(unused_variables)]`.
+  Before, the code it generated had an `#[allow(unused_variables)]`, which
+  failed with `error[E0453]: allow(unused_variables) incompatible with
+  previous forbid`.
 
 ### Migration
 
@@ -471,6 +497,16 @@ section at the end has the before/after snippets.
   if err.kind() == ProviderErrorKind::QuotaExhausted {
       ask_to_add_credit();
   }
+  ```
+
+- A run without a time limit leaves `timeout` unset. The same goes for
+  `RunConfig::timeout` (`None`) and `SubAgentConfig::timeout`:
+
+  ```rust
+  // Before
+  let options = RunOptions::new().timeout(Duration::MAX);
+  // After
+  let options = RunOptions::new();
   ```
 
 - A Tokio runtime built by hand needs its timers to abort a run.
