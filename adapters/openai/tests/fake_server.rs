@@ -60,8 +60,6 @@ async fn setup_error(server: &FakeServer, req: ChatRequest) -> OpenAIError {
     }
 }
 
-// ---------------------------------------------------------------- streaming
-
 #[tokio::test]
 async fn streams_text_without_a_key() {
     let server = FakeServer::start().await;
@@ -122,8 +120,6 @@ async fn conversation_runs_end_to_end() {
     assert_eq!(body["messages"][1]["content"], json!("Resume esto"));
 }
 
-// -------------------------------------------------------------------- tools
-
 #[ailoop_tool(description = "Search the user's notes")]
 async fn search_notes(query: String) -> String {
     format!("2 notes match {query}")
@@ -170,8 +166,6 @@ async fn tool_call_round_trip_through_conversation() {
     assert_eq!(tool["content"], json!("2 notes match rust"));
 }
 
-// ------------------------------------------------------------------- images
-
 #[tokio::test]
 async fn sends_jpeg_screenshot_as_data_uri() {
     let server = FakeServer::start().await;
@@ -199,8 +193,6 @@ async fn sends_jpeg_screenshot_as_data_uri() {
     );
 }
 
-// ------------------------------------------------------------------- errors
-
 #[tokio::test]
 async fn local_service_not_running() {
     let url = closed_local_url().await;
@@ -209,27 +201,32 @@ async fn local_service_not_running() {
     let err = collect(&model, hello_request()).await.unwrap_err();
     let one_attempt = started.elapsed();
     assert_eq!(err.kind(), ProviderErrorKind::Network);
+    assert_eq!(err.retry_classification(), RetryClassification::Permanent);
     assert!(model.client().is_local());
     assert!(
         matches!(&err, OpenAIError::Unreachable { url: u, local: true, .. } if *u == format!("{url}/chat/completions")),
         "{err:?}"
     );
-    // Not retried: the service is not running. A refused connection
-    // costs about the same each time (around 2 s on Windows), so a
-    // retry would at least double the time.
     let retrying = RetryingModel::new(OpenAIClient::new(&url).model("m"));
     let started = std::time::Instant::now();
     assert!(retrying.chat_stream(hello_request()).await.is_err());
     let elapsed = started.elapsed();
-    assert!(elapsed < one_attempt * 2 + Duration::from_millis(200));
+    assert!(
+        elapsed < one_attempt * 2 + Duration::from_millis(200),
+        "a retry would at least double the time: {elapsed:?} against {one_attempt:?}"
+    );
 }
 
 #[tokio::test]
 async fn remote_host_unreachable_is_offline() {
-    // `.invalid` never resolves (RFC 2606).
-    let model = OpenAIClient::new("https://api.example.invalid/v1").model("m");
+    let unresolvable_url = "https://api.example.invalid/v1";
+    let model = OpenAIClient::new(unresolvable_url).model("m");
     let err = collect(&model, hello_request()).await.unwrap_err();
     assert_eq!(err.kind(), ProviderErrorKind::Network);
+    assert_eq!(
+        err.retry_classification(),
+        RetryClassification::Transient { retry_after: None }
+    );
     assert!(
         matches!(&err, OpenAIError::Unreachable { url, local: false, .. } if url == "https://api.example.invalid/v1/chat/completions"),
         "{err:?}"
@@ -500,8 +497,6 @@ async fn unparseable_error_body_keeps_the_status_category() {
     }
 }
 
-// ------------------------------------------------------------------- models
-
 #[tokio::test]
 async fn lists_models() {
     let server = FakeServer::start().await;
@@ -564,7 +559,6 @@ async fn capabilities_from_openrouter_listing() {
         .await
         .unwrap();
     assert_eq!(caps, ModelCapabilities::new(Some(true), Some(false)));
-    // Complete from the listing: no native lookups.
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -640,8 +634,6 @@ async fn model_answers_supports_with_what_the_server_said() {
     assert_eq!(model.supports(Capability::Images), Some(true));
     assert_eq!(model.supports(Capability::Tools), Some(false));
 }
-
-// -------------------------------------------------------------------- azure
 
 const AZURE_CHAT: &str = "/openai/v1/chat/completions";
 

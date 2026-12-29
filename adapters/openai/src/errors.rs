@@ -184,9 +184,6 @@ fn classify_kind(
         OpenAIApiErrorKind::RateLimit | OpenAIApiErrorKind::ServerError => {
             RetryClassification::Transient { retry_after }
         }
-        // An unknown code is retried only when the status says the
-        // server, not the request, is at fault. Without a status (an
-        // event mid-stream) it is retried, like Azure's adapter does.
         OpenAIApiErrorKind::Other(_) => match status {
             Some(s)
                 if !(s.is_server_error()
@@ -214,9 +211,6 @@ fn classify_kind(
 impl Retryable for OpenAIError {
     fn retry_classification(&self) -> RetryClassification {
         match self {
-            // A local server that refuses the connection is not running;
-            // retrying only delays the message. A remote one may be a
-            // network blip.
             OpenAIError::Unreachable { local: true, .. } => RetryClassification::Permanent,
             OpenAIError::Unreachable { local: false, .. } | OpenAIError::Http(_) => {
                 RetryClassification::Transient { retry_after: None }
@@ -398,5 +392,27 @@ mod tests {
             OpenAIError::Config("x".into()).kind(),
             ProviderErrorKind::Other
         );
+    }
+
+    #[test]
+    fn unknown_kind_retries_on_timeout_conflict_and_mid_stream() {
+        let other = || OpenAIApiErrorKind::Other("x".into());
+        let mid_stream = OpenAIError::Provider {
+            kind: other(),
+            message: "m".into(),
+        };
+        for err in [
+            api(StatusCode::REQUEST_TIMEOUT, other()),
+            api(StatusCode::CONFLICT, other()),
+            mid_stream,
+        ] {
+            assert!(
+                matches!(
+                    err.retry_classification(),
+                    RetryClassification::Transient { .. }
+                ),
+                "{err:?}"
+            );
+        }
     }
 }

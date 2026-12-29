@@ -91,8 +91,6 @@ mod tests {
 
     #[test]
     fn tolerates_nulls_and_unknown_fields() {
-        // LM Studio and llama.cpp send `"tool_calls": null` and
-        // `"content": null`; OpenRouter adds `provider` and `native_finish_reason`.
         let json = r#"{"id":"x","provider":"Groq","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":null},"finish_reason":null,"native_finish_reason":null,"logprobs":null}],"usage":null}"#;
         let chunk: ChatCompletionsChunk = serde_json::from_str(json).unwrap();
         assert!(chunk.choices[0].delta.content.is_none());
