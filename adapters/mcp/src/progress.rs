@@ -26,11 +26,15 @@ pub(crate) struct ProgressRouter {
 }
 
 impl ProgressRouter {
-    /// Hold back [`Self::deliver`] while the guard lives. A call takes
-    /// it before sending its request, because the token to register is
-    /// only known once the request is out, and drops it once registered.
-    pub(crate) async fn hold_delivery(&self) -> RwLockReadGuard<'_, ()> {
-        self.registering.read().await
+    /// Hold back [`Self::deliver`] while the returned value lives. A
+    /// call takes it before sending its request, because the token to
+    /// register is only known once the request is out, and then
+    /// registers through it.
+    pub(crate) async fn hold_delivery(&self) -> HeldDelivery<'_> {
+        HeldDelivery {
+            router: self,
+            _guard: self.registering.read().await,
+        }
     }
 
     /// Route `params` once every [`Self::hold_delivery`] guard taken
@@ -38,17 +42,6 @@ impl ProgressRouter {
     pub(crate) async fn deliver(&self, params: ProgressNotificationParam) {
         let _registered = self.registering.write().await;
         self.route(params);
-    }
-
-    /// Send updates for `token` to `sink` until the returned guard is
-    /// dropped, which also covers a call whose future is dropped
-    /// mid-flight (a cancelled tool call).
-    pub(crate) fn register(&self, token: String, sink: ProgressSink) -> Registration {
-        self.sinks().insert(token.clone(), sink);
-        Registration {
-            router: self.clone(),
-            token,
-        }
     }
 
     /// Forward `params` to its call; unknown tokens (a call that already
@@ -72,6 +65,27 @@ impl ProgressRouter {
         // One map call per operation, so a poisoned lock is still
         // consistent.
         self.sinks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Deliveries held back by [`ProgressRouter::hold_delivery`], until this
+/// is dropped or consumed by [`Self::register`].
+pub(crate) struct HeldDelivery<'a> {
+    router: &'a ProgressRouter,
+    _guard: RwLockReadGuard<'a, ()>,
+}
+
+impl HeldDelivery<'_> {
+    /// Send updates for `token` to `sink` until the returned guard is
+    /// dropped, which also covers a call whose future is dropped
+    /// mid-flight (a cancelled tool call). Deliveries resume once the
+    /// token is in place.
+    pub(crate) fn register(self, token: String, sink: ProgressSink) -> Registration {
+        self.router.sinks().insert(token.clone(), sink);
+        Registration {
+            router: self.router.clone(),
+            token,
+        }
     }
 }
 
@@ -128,7 +142,10 @@ mod tests {
     async fn routes_by_token_and_drops_unknown_ones() {
         let router = ProgressRouter::default();
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let registration = router.register("run:call_1".into(), ProgressSink::new("call_1", tx));
+        let registration = router
+            .hold_delivery()
+            .await
+            .register("run:call_1".into(), ProgressSink::new("call_1", tx));
 
         let mut with_fields = param("run:call_1", 2.0);
         with_fields.total = Some(4.0);
@@ -183,8 +200,7 @@ mod tests {
         let first_poll = std::future::poll_fn(|cx| Poll::Ready(early.as_mut().poll(cx))).await;
         assert!(first_poll.is_pending(), "waits for the registration");
 
-        let _registration = router.register("7".into(), ProgressSink::new("call_1", tx));
-        drop(sending);
+        let _registration = sending.register("7".into(), ProgressSink::new("call_1", tx));
         early.await;
         router.deliver(param("8", 2.0)).await;
 

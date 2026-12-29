@@ -75,11 +75,10 @@ impl ToolDyn for McpTool {
                 .client
                 .send_request_with_option(request, PeerRequestOptions::no_options())
                 .await?;
-            let _routed = self.progress.register(
+            let _routed = sending.register(
                 token_key(&handle.progress_token),
                 ctx.progress_sink().clone(),
             );
-            drop(sending);
             match handle.await_response().await? {
                 ServerResult::CallToolResult(result) => Ok(result),
                 _ => Err(ServiceError::UnexpectedResponse),
@@ -132,6 +131,9 @@ pub(crate) fn stringify_content(content: &[ContentBlock]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
+
     use super::*;
 
     fn text(s: &str) -> ContentBlock {
@@ -182,15 +184,27 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn server_progress_reaches_the_call() {
+    /// Counts the `tools/call` requests that reach it.
+    struct CountingServer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl rmcp::ServerHandler for CountingServer {
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
+        }
+    }
+
+    /// A tool of an in-process `server`.
+    async fn connect_in_process(server: impl rmcp::ServerHandler) -> McpTool {
         use rmcp::ServiceExt;
 
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let server = ReportingServer {
-            release: release.clone(),
-        };
         tokio::spawn(async move {
             let running = server.serve(server_io).await.expect("server handshake");
             running.waiting().await.expect("server task");
@@ -201,14 +215,23 @@ mod tests {
             .serve(client_io)
             .await
             .expect("client handshake");
-        let tool = McpTool {
+        McpTool {
             client: Arc::new(client),
             progress,
             name_for_engine: "mcp__test__work".into(),
             name_at_server: "work".into(),
             definition: ToolDefinition::new("mcp__test__work", "", serde_json::json!({}), vec![]),
             backgroundable: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn server_progress_reaches_the_call() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tool = connect_in_process(ReportingServer {
+            release: release.clone(),
+        })
+        .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let ctx = ToolContext::detached()
@@ -230,5 +253,41 @@ mod tests {
         release.notify_one();
         let result = call.await.expect("call task");
         assert!(!result.is_error);
+    }
+
+    /// A queued delivery holds back new [`ProgressRouter::hold_delivery`]
+    /// calls, so a call that takes it before sending cannot send yet.
+    #[tokio::test]
+    async fn a_call_holds_delivery_before_it_sends() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = connect_in_process(CountingServer {
+            calls: calls.clone(),
+        })
+        .await;
+        let router = tool.progress.clone();
+
+        let earlier_call = router.hold_delivery().await;
+        let update = rmcp::model::ProgressNotificationParam::new(
+            rmcp::model::ProgressToken(rmcp::model::NumberOrString::Number(0)),
+            1.0,
+        );
+        let mut delivery = std::pin::pin!(router.deliver(update));
+        let first_poll = std::future::poll_fn(|cx| Poll::Ready(delivery.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending(), "queued behind the earlier call");
+
+        let call = tokio::spawn(async move {
+            tool.call(serde_json::json!({}), &ToolContext::detached())
+                .await
+        });
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sent before holding");
+
+        drop(earlier_call);
+        delivery.await;
+        let result = call.await.expect("call task");
+        assert!(!result.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
