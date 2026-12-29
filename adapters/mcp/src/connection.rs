@@ -331,32 +331,56 @@ mod tests {
         }
 
         fn get_info(&self) -> rmcp::model::ServerConfig {
-            rmcp::model::ServerConfig::new(
-                rmcp::model::ServerCapabilities::builder()
-                    .enable_tools()
-                    .build(),
-            )
+            tool_server_config()
         }
+    }
+
+    /// Lists the tools it is given, one per page.
+    struct PagedServer(Vec<rmcp::model::Tool>);
+
+    impl rmcp::ServerHandler for PagedServer {
+        async fn list_tools(
+            &self,
+            request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+            let page = request
+                .and_then(|r| r.cursor)
+                .map_or(0, |c| c.parse().expect("a cursor this server sent"));
+            let tools = self.0.get(page).cloned().into_iter().collect();
+            let mut result = rmcp::model::ListToolsResult::with_all_items(tools);
+            result.next_cursor = (page + 1 < self.0.len()).then(|| (page + 1).to_string());
+            Ok(result)
+        }
+
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            tool_server_config()
+        }
+    }
+
+    fn tool_server_config() -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
     }
 
     fn server_tool(name: &'static str) -> rmcp::model::Tool {
         rmcp::model::Tool::new(name, "does work", Arc::new(Default::default()))
     }
 
-    /// A connection to an in-process [`ListingServer`] with `tools`,
-    /// built the way `connect` builds one.
+    /// A connection to an in-process `server`, built the way `connect`
+    /// builds one.
     async fn connect_in_process(
         builder: McpConnectionBuilder,
-        tools: Vec<rmcp::model::Tool>,
+        server: impl rmcp::ServerHandler,
     ) -> McpConnection {
         use rmcp::ServiceExt;
 
         let (client_io, server_io) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let running = ListingServer(tools)
-                .serve(server_io)
-                .await
-                .expect("server handshake");
+            let running = server.serve(server_io).await.expect("server handshake");
             running.waiting().await.expect("server task");
         });
         let progress = ProgressRouter::default();
@@ -373,7 +397,7 @@ mod tests {
         for backgroundable in [false, true] {
             let connection = connect_in_process(
                 McpConnection::builder("test").backgroundable(backgroundable),
-                vec![server_tool("work")],
+                ListingServer(vec![server_tool("work")]),
             )
             .await;
             let tools = connection.list_tools().await.expect("list tools");
@@ -384,7 +408,7 @@ mod tests {
     }
 
     async fn discover(tools: Vec<rmcp::model::Tool>) -> Vec<DiscoveredTool> {
-        connect_in_process(McpConnection::builder("test"), tools)
+        connect_in_process(McpConnection::builder("test"), ListingServer(tools))
             .await
             .discover_tools()
             .await
@@ -462,11 +486,11 @@ mod tests {
     async fn list_tools_returns_the_discovered_tools_in_the_same_order() {
         let connection = connect_in_process(
             McpConnection::builder("test"),
-            vec![
+            ListingServer(vec![
                 server_tool("zeta"),
                 server_tool("alpha"),
                 server_tool("mid"),
-            ],
+            ]),
         )
         .await;
 
@@ -478,6 +502,21 @@ mod tests {
         let listed: Vec<_> = listed.iter().map(|t| t.name()).collect();
         assert_eq!(discovered, expected);
         assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    async fn discover_tools_follows_every_page_in_order() {
+        let server = PagedServer(vec![
+            server_tool("zeta"),
+            server_tool("alpha"),
+            server_tool("mid"),
+        ]);
+        let connection = connect_in_process(McpConnection::builder("test"), server).await;
+
+        let found = connection.discover_tools().await.expect("discover tools");
+
+        let names: Vec<_> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["zeta", "alpha", "mid"]);
     }
 
     #[tokio::test]
