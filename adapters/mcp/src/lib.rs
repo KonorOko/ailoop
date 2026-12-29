@@ -41,6 +41,7 @@
 #![deny(missing_docs)]
 
 mod connection;
+mod discovery;
 mod errors;
 mod launch;
 mod naming;
@@ -48,5 +49,6 @@ mod progress;
 mod tool;
 
 pub use connection::{McpConnection, McpConnectionBuilder};
+pub use discovery::DiscoveredTool;
 pub use errors::McpError;
 pub use tool::McpTool;
