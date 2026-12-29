@@ -73,9 +73,6 @@ mod tests {
 
     #[test]
     fn http_date_retry_after_is_not_yet_supported() {
-        // Documents current behavior: the helper falls back to `None`
-        // for HTTP-date form (`Wed, 21 Oct 2015 07:28:00 GMT`). Replace
-        // this test if we add date parsing later.
         let mut h = HeaderMap::new();
         h.insert(
             "retry-after",
@@ -159,7 +156,7 @@ mod tests {
 
     #[test]
     fn other_invalid_request_stays_invalid_request() {
-        // Documented validation error from the same page.
+        // https://platform.claude.com/docs/en/api/errors#prefill-not-supported
         let body = r#"{
             "type": "error",
             "error": {
