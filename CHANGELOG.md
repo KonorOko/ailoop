@@ -8,187 +8,21 @@ and this project adheres to
 
 ## [Unreleased]
 
-### Fixed
-
-- `ailoop-anthropic`: `ReasoningEffort` no longer gets a 400 on current
-  Claude models. Claude 4.6 and later reject `thinking.budget_tokens`, so
-  they now receive `thinking: {"type":"adaptive"}` and
-  `output_config.effort`. `budget_tokens` is only sent to a closed list
-  of legacy models: Claude 4.5 and earlier (`claude-haiku-4-5`,
-  `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-4-1`,
-  `claude-*-4-0`) and the `claude-3-*` family, in their bare, dated,
-  Vertex (`@`) and Bedrock (`anthropic.`) spellings. Any other id,
-  including unknown ones, is treated as adaptive.
-- `ailoop-anthropic`: `additional_params.output_config` is now merged key
-  by key into the `output_config` the adapter builds, so passing
-  `output_config.format` or `task_budget` no longer drops the typed
-  `effort`. A key set on both sides takes the `additional_params` value.
-  Every other key still replaces the typed value wholesale.
-- `ailoop-anthropic`: a stream cut off before Anthropic finished the
-  message no longer looks complete. Before, a body that stopped early
-  ended in `TurnFinished { reason: EndTurn }`. Now, if the stream ends
-  without `message_stop`, or `message_stop` arrives without a
-  `stop_reason` in an earlier `message_delta`, it fails with the new
-  `AnthropicError::Interrupted` instead of emitting `TurnFinished`. Its
-  `kind()` is `Interrupted` and `RetryingModel` treats it as transient.
-  Chunks received before the cut are still delivered.
-
-- A step aborted by cancelling the run or by its timeout no longer
-  throws away the results of its tool calls. A call that had already
-  returned keeps its result, also when it finished in the same
-  concurrent batch or when the abort lands in another call's
-  `on_after_tool_call*` hooks; the kept results go through those hooks
-  first, with a deadline (see "Changed" below). The call that was
-  running gets `the run was aborted ({reason}) while it ran; it may have
-  partly completed` instead of `Tool not run: the run was aborted
-  ({reason})`, which now only goes to calls that never started (a call
-  waiting for its turn, since tools that are not `concurrency_safe` run
-  one at a time). The call whose `after` hooks the abort lands in now
-  gets its `StreamChunk::ToolResult` too, so each call of a step gets
-  exactly one.
-- Cancelling the run is no longer taken for `RunControl::cancel_tool`
-  when it lands at the end of a call's `before` hooks: the call gets the
-  abort text and its `ToolResult` has `cancelled = false`.
-- A `backgroundable` tool that cancels its own token
-  (`ToolContext::cancellation`) without having been moved to the
-  background is now recorded as cancelled while it ran: the model reads
-  the `EngineStop::CancelledWhileRunning` text (by default `Tool cancelled
-  by the caller while running; it may have partly completed`) and its
-  `StreamChunk::ToolResult` has `cancelled: true`. Before, it read
-  `Background tool call cancelled by the caller; it may have partly
-  completed`, with `cancelled` unset.
-
-- `ailoop-mcp`: the progress an MCP server reports reaches the call again.
-  With `rmcp` 1.8 or later, which is what a new project resolved to, the
-  `progressToken` the adapter chose was overwritten before the request was
-  sent, so every `ToolProgress` of an MCP tool was dropped without a
-  warning. The adapter now uses the token that is actually sent.
-- `ailoop`: a resumed run that suspends again keeps the calls already
-  answered that come after the deferred one. Before, the new suspension
-  stored them as `CallState::Waiting`, so the next resume ran them: a call
-  with malformed arguments ran with `{}`, and one stopped with
-  `RunControl::cancel_tool` ran anyway. If the run aborted at that point,
-  the history recorded them as not run instead of with their result.
+This release adds a provider-agnostic error kind, a model with its type
+erased, and control over what happens when a tool call is cut short.
+`ailoop-openai` is published for the first time: it talks to OpenAI,
+Azure OpenAI and compatible servers, and replaces `ailoop-azure-openai`,
+which is removed. The breaking changes affect code that builds or fully
+destructures `StreamChunk::TurnFinished`, that matches Anthropic's
+`"refusal"` stop reason or its exhausted-credit error, that sends a
+`ReasoningEffort` to an Anthropic model under an alias or relies on what
+`Minimal` and `Budget(n)` send, that aborts runs on a Tokio runtime
+without timers, that connects to an MCP server with a protocol version
+`rmcp` does not know, or that uses Azure OpenAI. The MSRV is still 1.88.
+Every entry describes the change against 1.0.0-rc.7; the Migration
+section at the end has the before/after snippets.
 
 ### Added
-
-- `ReasoningEffort::XHigh` and `ReasoningEffort::Max`. On adaptive
-  Anthropic models they send `"xhigh"` and `"max"` (`XHigh` is sent as
-  `"high"` to Claude Opus 4.6 and Sonnet 4.6, which predate it); on
-  legacy models they send `budget_tokens` 32768 and 65536. Chat
-  Completions (`ailoop-openai`, Azure included) sends both as `"high"`.
-- `AnthropicChatModel::thinking_mode(ThinkingMode::Budget | Adaptive)`
-  forces the wire shape for ids the model list cannot read, such as an
-  alias behind a proxy.
-- `AnthropicChatModel::server_fallbacks(true)` opts into Anthropic's
-  server-side fallbacks: every request sends the
-  `server-side-fallback-2026-07-01` beta header and `"fallbacks":
-  "default"`, so a request a safety classifier declines is re-run on the
-  model Anthropic recommends for that refusal category. It is sent for
-  every model id and never dropped silently. A `fallbacks` key in
-  `additional_params` replaces `"default"`.
-- `FinishReason::Refusal`: the provider declined to answer. Anthropic's
-  `stop_reason: "refusal"` used to arrive as `Other("refusal")`.
-- `StreamChunk::TurnFinished` has a `model: Option<String>` field with the
-  model that produced the turn, as the provider reports it. The Anthropic
-  adapter reads it from `message_start` and from the `fallback` block, so
-  after a server-side fallback it names the fallback model. `JsonTracer`
-  writes it to `turn_finished` and `TracingMiddleware` logs it.
-
-- `CancelPolicy` (`Race`, the default, or `Await`) in `ailoop-tools`,
-  re-exported from `ailoop`: what the engine does with a running tool
-  call when that call is cancelled. `Race` drops the call; `Await` fires
-  its token, waits for it to return and records what it returned. A
-  tool reports it through `ToolDyn::cancel_policy` (default `Race`); a
-  typed `Tool` sets `const CANCEL_POLICY`, which the blanket impl
-  forwards, and `#[ailoop_tool(cancel_await)]` sets it to `Await`.
-  `TimeoutTool` forwards the policy of the tool it wraps; `McpTool` and
-  `SubAgentTool` stay `Race`. See the `ailoop-tools` README.
-- `StreamChunk::ToolResult` has a `cancelled: bool` field, set when
-  `RunControl::cancel_tool` stopped the call or the run's cancellation
-  waited for a `CancelPolicy::Await` call, and
-  `StreamChunk::cancelled_tool_result` builds it with `cancelled` set
-  (`StreamChunk::tool_result` leaves it unset). The variant was already
-  `#[non_exhaustive]`.
-- `JsonTracer` writes `cancelled` (always present, like on
-  `background_tool_finished`) to every `tool_result` line.
-- What the model reads when the engine cuts off a tool call or does not
-  run it can be changed, per tool and per conversation. `EngineStop`, in
-  `ailoop-core` and re-exported from `ailoop`, says why the call was
-  stopped: `CancelledBeforeRun`, `CancelledWhileRunning`,
-  `NotRun(AbortReason)`, `AbortedWhileRunning(AbortReason)`,
-  `ResultWithheld(AbortReason)`, `InterruptedOnResume`,
-  `CancelledInBackground` and `AbandonedSuspension { reason }`. It is
-  `#[non_exhaustive]`. The text comes from the first of these that gives
-  one:
-  1. The tool: `ToolDyn::stopped_result`, `Tool::stopped_result` (which
-     the blanket impl forwards) or `#[ailoop_tool(stopped_result =
-     path)]`, with a `fn(&EngineStop) -> Option<ToolResultContent>`.
-     `TimeoutTool` forwards the one of the tool it wraps.
-  2. The conversation: `ConversationBuilder::stopped_result`, or
-     `RunConfig::stopped_result` without a `Conversation`. It also
-     receives the tool's name.
-  3. The engine's text, unchanged, when both return `None` (the default).
-
-  The result is always recorded with `is_error: true`. Neither is called
-  when the engine waits for a `CancelPolicy::Await` call and records what
-  it returned. Both may run inside a `Drop`, so they must not block or
-  panic. See the `ailoop-tools` README.
-- `Tool::invalid_args` and `Tool::render_error`: a typed tool chooses what
-  the model reads when the arguments of a call don't deserialize and when
-  `call` returns `Err`. They return a `ToolResultContent`, whose blocks
-  are kept and which is always recorded with `is_error: true`. The
-  defaults are the texts from before, `Invalid args: {err}` and the
-  error's `Display`, so nothing changes for a tool that does not
-  implement them. See the `ailoop-tools` README.
-- `CompletionModel::supports(Capability) -> Option<bool>`: whether a
-  model accepts images or tools, asked without knowing the adapter.
-  `None` means the adapter does not know, and is the default, so existing
-  implementations keep compiling. It answers from what the adapter
-  already knows, without going to the network, and does not change what
-  requests send. `BoxedModel` and `RetryingModel` forward it; a wrapper of
-  your own around a `CompletionModel` should forward it too, or it answers
-  `None` whatever the inner model says.
-  - `ailoop-anthropic` answers from the model id: `Some(true)` for images
-    and tools on Claude 3 and later (`opus`, `sonnet`, `haiku`, `fable`
-    and `mythos`, in their bare, dated, Vertex and Bedrock spellings),
-    `None` for any other id. Never `Some(false)`.
-  - `ailoop-openai` answers what `OpenAIChatModel::with_capabilities` was
-    given, `None` without it.
-- `OpenAIChatModel::with_capabilities(ModelCapabilities)` records what a
-  model accepts, so that `supports` answers with it. Pass what
-  `OpenAIClient::model_capabilities` returned, or a value built with
-  `ModelCapabilities::new`. Nothing is inferred from the model's name.
-- `AnthropicClient::list_models` lists the models the API key can use,
-  from `GET /v1/models`, following the pagination to the last page. Each
-  one is an `AnthropicModelInfo` (`#[non_exhaustive]`) with `id`,
-  `display_name`, `created_at` and, when the server reports them,
-  `images`, `max_input_tokens` and `max_tokens`. The endpoint does not say
-  whether a model accepts tools. The URL is the messages URL with
-  `messages` replaced by `models`; `AnthropicClient::with_models_url` sets
-  another one, for a proxy with a different layout. `list_models` fails
-  with `AnthropicError::Config`, before sending anything, when the models
-  URL is not a valid `http` or `https` URL, or when none was set and the
-  messages URL does not end in `/messages`; and also when the server
-  answers 404, which means it has no model list at that URL. A list that
-  says there are more pages but gives no cursor, or repeats one, is
-  `AnthropicError::Json`.
-
-- `ailoop-mcp`: `McpConnection::discover_tools` lists the server's tools
-  like `list_tools`, in the same order, with what the server says about
-  each. A `DiscoveredTool` (`#[non_exhaustive]`) has the `tool` to
-  register, its `name` at the server, its `title` and its
-  `read_only_hint` (`None` when the server did not say). The title and
-  the hint are the server's claims, not a guarantee.
-
-### Changed (BREAKING)
-
-- `StreamChunk::TurnFinished` gains the `model` field. Code that builds
-  the variant (scripted models, test fixtures, custom adapters) must set
-  it, usually to `None`; patterns that list every field need `model` or
-  `..`.
-- `ailoop-anthropic`: a `refusal` stop reason is now
-  `FinishReason::Refusal` instead of `FinishReason::Other("refusal")`.
 
 - `ProviderErrorKind` and `ProviderError::kind()` say what went wrong at
   the provider without downcasting the adapter's error: `Network`,
@@ -199,24 +33,16 @@ and this project adheres to
   to wait stays in `Retryable::retry_classification()`, so combine the
   two. `Capability` (`Images`, `Tools`) is `#[non_exhaustive]` too. Both
   are re-exported from `ailoop`.
-- `kind()` is the primitive. `is_context_overflow()` now defaults to
-  `kind() == ContextOverflow`, so an adapter implements only `kind()`.
-  `kind()` defaults to `Other`, so an existing impl that overrides only
-  `is_context_overflow()` keeps compiling and behaving the same.
-- `AnthropicError` and `AzureOpenAIError` implement `kind()`. HTTP
-  envelopes and mid-stream error events map from their typed kind
-  (`AnthropicApiErrorKind::provider_kind()`,
-  `AzureOpenAIApiErrorKind::provider_kind()`), and a body that is not an
-  error envelope maps from its status (401, 403, 404, 413, 429, 5xx).
-  `Http` and an SSE transport failure are `Network`; other SSE failures,
-  `Json`, `Config` and Azure's `UnsupportedContent` are `Other`. Azure's
-  `DeploymentNotFound` and `NotFound` are `ModelNotFound`, and its
-  `ContentFilter` is `ContentFilter`.
-- `AnthropicApiErrorKind::InsufficientCredit`: `from_error` recognises an
-  exhausted credit balance by the `"credit balance"` phrase in the
-  message (on an `invalid_request_error`, a `permission_error` or an
-  unknown type). Its kind is `QuotaExhausted` and it is `Permanent`;
-  before, it was a plain `InvalidRequest`.
+  - `is_context_overflow()` now defaults to `kind() == ContextOverflow`,
+    so an adapter implements only `kind()`. `kind()` defaults to `Other`,
+    so an existing impl that overrides only `is_context_overflow()` keeps
+    compiling and behaving the same.
+  - `AnthropicError` implements it. HTTP envelopes and mid-stream error
+    events map from their typed kind
+    (`AnthropicApiErrorKind::provider_kind()`), and a body that is not an
+    error envelope maps from its status (401, 403, 404, 413, 429, 5xx).
+    `Http` and an SSE transport failure are `Network`; other SSE
+    failures, `Json` and `Config` are `Other`.
 - `EngineError::provider_kind()` and `RunError::provider_kind()` return
   the provider's kind for `EngineError::Model` and
   `EngineError::ContextOverflow`, and `None` for the other variants.
@@ -237,44 +63,50 @@ and this project adheres to
   `ScriptedError::of(kind, Option<Duration>)` writes the marker. The
   older `permanent`, `transient[:<ms>]` and `context_overflow` anywhere
   in the message still work.
+  A message that starts with one of the new markers used to be permanent
+  and is now classified by it.
 - New crate `ailoop-openai`: a Chat Completions adapter for OpenAI,
   Azure OpenAI and the servers that speak the same API, such as
-  OpenRouter, Ollama, LM Studio, vLLM and llama.cpp. The base URL is
-  configurable and the key optional, so a local server works without
-  one. It streams text, tool calls and the visible reasoning of local
-  models, and sends images as `data:` URIs. `OpenAIClient::list_models`
-  reads `GET /models`. `OpenAIClient::model_capabilities` says whether a
-  model accepts images and tools when the server states it
-  (OpenRouter's listing, Ollama's `/api/show`, LM Studio's
-  `/api/v1/models`, the last two only for local servers), and leaves the
-  answer unknown otherwise.
-- `OpenAIClient::azure(endpoint, AzureAuth)` targets an Azure resource's
-  v1 API (`{endpoint}/openai/v1`), and `OpenAIClient::azure_from_env()`
-  reads the same `AZURE_OPENAI_*` variables as before. `AzureAuth` is
-  `ApiKey` (sent as `api-key:`), `Token` or `Provider(Arc<dyn
-  TokenProvider>)`, and `CachingTokenProvider` moves into the crate.
-  On Azure the output limit is sent as `max_completion_tokens`, which
-  Azure documents as replacing the deprecated `max_tokens`.
-  `list_models` on Azure lists base models, not deployments, and
-  `model_capabilities` answers unknown without sending a request.
-- `OpenAIError` implements `ProviderError::kind()`. A connection failure
-  is `Network`, and `OpenAIClient::is_local()` tells a local server that
-  is not running apart from a missing network. Quota and credit errors
-  (OpenAI's `insufficient_quota`, OpenRouter's 402) are
-  `QuotaExhausted`, "does not support images/tools" is
-  `Unsupported(Capability)`, Azure's `DeploymentNotFound` is
-  `ModelNotFound`, `content_filter` is `ContentFilter`, and 413 is
-  `RequestTooLarge`. The retry delay comes from `Retryable`, read from
-  `retry-after-ms`, `retry-after` or OpenAI's `x-ratelimit-reset-*`
-  headers.
-- A stream that ends without `[DONE]` or a `finish_reason` is
-  `OpenAIError::Interrupted`, not a complete answer. `[DONE]` without a
-  `finish_reason` is a normal end, because some local servers never
-  send one.
-- Ignored live test against Azure: `cargo test -p ailoop-live-tests
-  --test openai_azure -- --ignored`, with `AZURE_OPENAI_ENDPOINT`, one
-  of `AZURE_OPENAI_API_KEY` or `AZURE_OPENAI_TOKEN`, and
-  `AILOOP_AZURE_DEPLOYMENT`.
+  OpenRouter, Ollama, LM Studio, vLLM and llama.cpp. It streams text,
+  tool calls and the visible reasoning of local models, and sends images
+  as `data:` URIs.
+  - `OpenAIClient::new(base_url)` takes any base URL, and the key is
+    optional, so a local server works without one. `openai`,
+    `openrouter`, `ollama`, `lm_studio` and `from_env`
+    (`OPENAI_BASE_URL`, `OPENAI_API_KEY`) are shortcuts. `header`,
+    `http_client`, `stream_usage` and `max_tokens_field` adjust the
+    requests; `MaxTokensField` says whether the output limit is sent as
+    `max_tokens` or `max_completion_tokens`, the default for OpenAI and
+    Azure.
+  - `OpenAIClient::azure(endpoint, AzureAuth)` targets an Azure
+    resource's v1 API (`{endpoint}/openai/v1`), and
+    `OpenAIClient::azure_from_env()` reads the `AZURE_OPENAI_*`
+    variables. `AzureAuth` is `ApiKey` (sent as `api-key:`), `Token` or
+    `Provider(Arc<dyn TokenProvider>)`, and `CachingTokenProvider` caches
+    the tokens of another provider.
+  - `OpenAIClient::list_models` reads `GET /models` into `ModelInfo`
+    values. On Azure it lists base models, not deployments.
+  - `OpenAIClient::model_capabilities` says whether a model accepts
+    images and tools when the server states it (OpenRouter's listing,
+    Ollama's `/api/show`, LM Studio's `/api/v1/models`, the last two only
+    for local servers), and leaves the answer unknown otherwise. On Azure
+    it answers unknown without sending a request.
+  - `OpenAIChatModel::with_capabilities(ModelCapabilities)` records what
+    a model accepts, so that `CompletionModel::supports` answers with it.
+    Pass what `model_capabilities` returned, or a value built with
+    `ModelCapabilities::new`. Nothing is inferred from the model's name.
+  - `OpenAIError` implements `ProviderError::kind()`. A connection
+    failure is `Network`, and `OpenAIClient::is_local()` tells a local
+    server that is not running apart from a missing network. Quota and
+    credit errors (OpenAI's `insufficient_quota`, OpenRouter's 402) are
+    `QuotaExhausted`, and "does not support images/tools" is
+    `Unsupported(Capability)`. The retry delay comes from `Retryable`,
+    read from `retry-after-ms`, `retry-after` or OpenAI's
+    `x-ratelimit-reset-*` headers.
+  - A stream that ends without `[DONE]` or a `finish_reason` is
+    `OpenAIError::Interrupted`, not a complete answer. `[DONE]` without a
+    `finish_reason` is a normal end, because some local servers never
+    send one.
 - `BoxedModel`, a `CompletionModel` with its type erased, for code that
   picks a provider at runtime and stores the models in one field, `Vec`
   or map. `BoxedModel::new(model)` takes any model whose error
@@ -289,6 +121,173 @@ and this project adheres to
   original error, and `downcast_ref`, `downcast` and `into_inner` give
   it back. A compaction error from a boxed summarizer has the
   `BoxedError` as its `source()`, one level above the adapter's error.
+- `CompletionModel::supports(Capability) -> Option<bool>`: whether a
+  model accepts images or tools, asked without knowing the adapter.
+  `None` means the adapter does not know, and is the default, so existing
+  implementations keep compiling. It answers from what the adapter
+  already knows, without going to the network, and does not change what
+  requests send. `BoxedModel` and `RetryingModel` forward it; a wrapper of
+  your own around a `CompletionModel` should forward it too, or it answers
+  `None` whatever the inner model says.
+  - `ailoop-anthropic` answers from the model id: `Some(true)` for images
+    and tools on Claude 3 and later (`opus`, `sonnet`, `haiku`, `fable`
+    and `mythos`, in their bare, dated, Vertex and Bedrock spellings),
+    `None` for any other id. Never `Some(false)`.
+  - `ailoop-openai` answers what `OpenAIChatModel::with_capabilities` was
+    given, `None` without it.
+- `ReasoningEffort::XHigh` and `ReasoningEffort::Max`. On adaptive
+  Anthropic models they send `"xhigh"` and `"max"` (`XHigh` is sent as
+  `"high"` to Claude Opus 4.6 and Sonnet 4.6, which predate it); on
+  legacy models they send `budget_tokens` 32768 and 65536. Chat
+  Completions (`ailoop-openai`, Azure included) sends both as `"high"`.
+- `AnthropicChatModel::thinking_mode(ThinkingMode::Budget | Adaptive)`
+  forces the wire shape for ids the model list cannot read, such as an
+  alias behind a proxy.
+- `AnthropicChatModel::server_fallbacks(true)` opts into Anthropic's
+  server-side fallbacks: every request sends the
+  `server-side-fallback-2026-07-01` beta header and `"fallbacks":
+  "default"`, so a request a safety classifier declines is re-run on the
+  model Anthropic recommends for that refusal category. It is sent for
+  every model id and never dropped silently. A `fallbacks` key in
+  `additional_params` replaces `"default"`.
+- `AnthropicClient::list_models` lists the models the API key can use,
+  from `GET /v1/models`, following the pagination to the last page. Each
+  one is an `AnthropicModelInfo` (`#[non_exhaustive]`) with `id`,
+  `display_name`, `created_at` and, when the server reports them,
+  `images`, `max_input_tokens` and `max_tokens`. The endpoint does not say
+  whether a model accepts tools. The URL is the messages URL with
+  `messages` replaced by `models`; `AnthropicClient::with_models_url` sets
+  another one, for a proxy with a different layout. `list_models` fails
+  with `AnthropicError::Config`, before sending anything, when the models
+  URL is not a valid `http` or `https` URL, or when none was set and the
+  messages URL does not end in `/messages`; and also when the server
+  answers 404, which means it has no model list at that URL. A list that
+  says there are more pages but gives no cursor, or repeats one, is
+  `AnthropicError::Json`.
+- `CancelPolicy` (`Race`, the default, or `Await`) in `ailoop-tools`,
+  re-exported from `ailoop`: what the engine does with a running tool
+  call when that call is cancelled. `Race` drops the call; `Await` fires
+  its token, waits for it to return and records what it returned. A
+  tool reports it through `ToolDyn::cancel_policy` (default `Race`); a
+  typed `Tool` sets `const CANCEL_POLICY`, which the blanket impl
+  forwards, and `#[ailoop_tool(cancel_await)]` sets it to `Await`.
+  `TimeoutTool` forwards the policy of the tool it wraps; `McpTool` and
+  `SubAgentTool` stay `Race`. See the `ailoop-tools` README.
+  With an `Await` tool:
+  - `RunControl::cancel_tool` and `RunControl::cancel_background_tool`
+    fire the call's token and wait for it. The call's result is what the
+    tool returned, with `cancelled = true` (on `StreamChunk::ToolResult`
+    or `BackgroundToolResult`), instead of the engine's cancellation
+    error.
+  - Cancelling the run through `RunConfig::cancellation` waits for the
+    `Await` calls that were running and records their real results, with
+    `cancelled = true`, before the run ends as aborted. The `Race` calls
+    of the same step are dropped, and the calls still waiting for their
+    turn do not start.
+  - The run timeout never waits: it drops an `Await` call like a `Race`
+    one, also when it passes while the run's cancellation is waiting (the
+    run then ends as `Aborted(Timeout)`). A dropped run stream drops
+    every running call, whatever its policy.
+- `StreamChunk::ToolResult` has a `cancelled: bool` field, set when
+  `RunControl::cancel_tool` stopped the call or the run's cancellation
+  waited for a `CancelPolicy::Await` call, and
+  `StreamChunk::cancelled_tool_result` builds it with `cancelled` set
+  (`StreamChunk::tool_result` leaves it unset). The variant was already
+  `#[non_exhaustive]`. `JsonTracer` writes the field to every
+  `tool_result` line, like on `background_tool_finished`.
+- What the model reads when the engine cuts off a tool call or does not
+  run it can be changed, per tool and per conversation. `EngineStop`, in
+  `ailoop-core` and re-exported from `ailoop`, says why the call was
+  stopped: `CancelledBeforeRun`, `CancelledWhileRunning`,
+  `NotRun(AbortReason)`, `AbortedWhileRunning(AbortReason)`,
+  `ResultWithheld(AbortReason)`, `InterruptedOnResume`,
+  `CancelledInBackground` and `AbandonedSuspension { reason }`. It is
+  `#[non_exhaustive]`. The text comes from the first of these that gives
+  one:
+  1. The tool: `ToolDyn::stopped_result`, `Tool::stopped_result` (which
+     the blanket impl forwards) or `#[ailoop_tool(stopped_result =
+     path)]`, with a `fn(&EngineStop) -> Option<ToolResultContent>`.
+     `TimeoutTool` forwards the one of the tool it wraps.
+  2. The conversation: `ConversationBuilder::stopped_result`, or
+     `RunConfig::stopped_result` without a `Conversation`. It also
+     receives the tool's name.
+  3. The engine's own text, when both return `None` (the default).
+
+  The result is always recorded with `is_error: true`. Neither is called
+  when the engine waits for a `CancelPolicy::Await` call and records what
+  it returned. Both may run inside a `Drop`, so they must not block or
+  panic. See the `ailoop-tools` README.
+- `Tool::invalid_args` and `Tool::render_error`: a typed tool chooses what
+  the model reads when the arguments of a call don't deserialize and when
+  `call` returns `Err`. They return a `ToolResultContent`, whose blocks
+  are kept and which is always recorded with `is_error: true`. The
+  defaults are the texts from before, `Invalid args: {err}` and the
+  error's `Display`, so nothing changes for a tool that does not
+  implement them. See the `ailoop-tools` README.
+- `ailoop-mcp`: `McpConnection::discover_tools` lists the server's tools
+  like `list_tools`, in the same order, with what the server says about
+  each. A `DiscoveredTool` (`#[non_exhaustive]`) has the `tool` to
+  register, its `name` at the server, its `title` and its
+  `read_only_hint` (`None` when the server did not say). The title and
+  the hint are the server's claims, not a guarantee.
+
+### Changed (BREAKING)
+
+- `StreamChunk::TurnFinished` has a new `model: Option<String>` field with
+  the model that produced the turn, as the provider reports it. Code that
+  builds the variant (scripted models, test fixtures, custom adapters)
+  must set it, usually to `None`; patterns that list every field need
+  `model` or `..`. The Anthropic adapter reads it from `message_start` and
+  from the `fallback` block, so after a server-side fallback it names the
+  fallback model. `JsonTracer` writes it to `turn_finished` and
+  `TracingMiddleware` logs it.
+- `FinishReason::Refusal`: the provider declined to answer. Anthropic's
+  `stop_reason: "refusal"` arrives as this variant instead of
+  `FinishReason::Other("refusal")`, and `JsonTracer` writes its kind as
+  `"refusal"` instead of `"other"`.
+- `ailoop-anthropic`: a `ReasoningEffort` is sent as adaptive thinking to
+  every model id that is not on the list of legacy models (see "Fixed"
+  below), where every id used to get `budget_tokens`:
+  - An id the adapter does not recognise, such as a proxy's alias, counts
+    as adaptive. If it names a legacy model, set
+    `thinking_mode(ThinkingMode::Budget)`.
+  - `ReasoningEffort::Minimal` is sent as `effort: "low"` and does
+    **not** turn thinking off: adaptive models cannot disable it, and
+    several reject `{"type":"disabled"}` with a 400. On legacy models it
+    still sends `{"type":"disabled"}`.
+  - `ReasoningEffort::Budget(n)` is bucketised like Chat Completions:
+    below 2048 is `"low"`, below 8192 is `"medium"`, otherwise `"high"`.
+    Legacy models still get `n` verbatim.
+- `AnthropicApiErrorKind::InsufficientCredit`: `from_error` recognises an
+  exhausted credit balance by the `"credit balance"` phrase in the
+  message (on an `invalid_request_error`, a `permission_error` or an
+  unknown type). Its kind is `QuotaExhausted` and it is `Permanent`;
+  before, it was a plain `InvalidRequest`, `Permission` or `Other`.
+- Aborting a run whose step keeps tool results needs the Tokio runtime's
+  timers (`enable_time`), also without a `timeout`, because the `after`
+  hooks of those results now run under a deadline (see "Changed" below).
+  On a runtime built without them, that abort panics.
+- `ailoop-mcp`: `connect` fails with `McpError::Service` when the server
+  answers `initialize` with a protocol version `rmcp` does not know, such
+  as `2024-10-07` or a draft. Before, it connected.
+- Azure OpenAI, now used through `OpenAIClient::azure`, differs from
+  `ailoop-azure-openai` 1.0.0-rc.7 in more than its names:
+  - The HTTP status decides an error's kind first, and the body's code
+    refines it; before, only the code counted. An error code the adapter
+    does not know is no longer always retried: only when the status is
+    429, 5xx, 408 or 409, or when it arrives mid-stream with no status.
+    `insufficient_quota` is not retried.
+  - A non-JSON error body (an Azure Front Door page) is
+    `OpenAIError::Api`, with up to 2000 characters of the body as
+    `message`.
+  - A stream cut off early fails with `OpenAIError::Interrupted`, which
+    is retryable, instead of ending in `TurnFinished`.
+  - The output limit is sent as `max_completion_tokens`, which Azure
+    documents as replacing the deprecated `max_tokens`. Go back with
+    `max_tokens_field(MaxTokensField::MaxTokens)`.
+  - Connecting gives up after 10 seconds (`DEFAULT_CONNECT_TIMEOUT`);
+    `http_client` sets another client.
+  - `azure_from_env` treats a blank variable as unset.
 
 ### Removed (BREAKING)
 
@@ -297,41 +296,8 @@ and this project adheres to
   below. Version `1.0.0-rc.7` of `ailoop-azure-openai` stays on
   crates.io.
 
-### Changed (BREAKING)
-
-- Azure: an error code the adapter does not know (`Other`) is no longer
-  always retried. It is retried only when the status is 5xx, 408 or 409,
-  or when it arrives mid-stream with no status. A non-JSON error body
-  (an Azure Front Door page) is now `OpenAIError::Api` with the body as
-  `message`, instead of `AzureOpenAIError::Status`.
-
 ### Changed
 
-- `ailoop-anthropic`: the `Display` text of `AnthropicError::Config` is now
-  `invalid configuration: {0}` (was `missing required configuration: {0}`),
-  and that of `AnthropicError::Json` is `malformed payload: {0}` (was
-  `malformed event payload: {0}`).
-- On adaptive Anthropic models, `ReasoningEffort::Minimal` is sent as
-  `effort: "low"` and does **not** turn thinking off: those models cannot
-  disable it, and several reject `{"type":"disabled"}` with a 400. On
-  legacy models it still sends `{"type":"disabled"}`.
-- On adaptive Anthropic models, `ReasoningEffort::Budget(n)` is
-  bucketised like Chat Completions: below 2048 is `"low"`, below 8192 is
-  `"medium"`, otherwise `"high"`. Legacy models still get `n` verbatim.
-
-- With a `CancelPolicy::Await` tool, `RunControl::cancel_tool` and
-  `RunControl::cancel_background_tool` fire the call's token and wait
-  for it, and the call's result is what the tool returned, with
-  `cancelled = true` (on `StreamChunk::ToolResult` or
-  `BackgroundToolResult`), instead of the engine's cancellation error.
-  Cancelling the run through `RunConfig::cancellation` waits for the
-  `Await` calls that were running and records their real results, with
-  `cancelled = true`, before the run ends as aborted; the `Race` calls of the same step are dropped
-  and the calls still waiting for their turn do not start. The run
-  timeout never waits: it drops an `Await` call like a `Race` one, also
-  when it passes while the run's cancellation is waiting (the run then
-  ends as `Aborted(Timeout)`). A dropped run stream drops every running
-  call, whatever its policy.
 - A run cancelled (or timed out) during a step that would suspend now
   ends as aborted instead of suspended: the step's deferred and pending
   calls get the abort's `not run` text.
@@ -347,9 +313,8 @@ and this project adheres to
   result). The calls the abort itself answers fire no `after` hooks. A
   hook the abort lands in carries on from where it was. The hooks have
   one deadline of 2 seconds for the whole step, not configurable, so an
-  aborted run can take that much longer to close, and aborting needs the
-  Tokio runtime's timers (`enable_time`). When it passes, the hook in
-  progress is dropped and no other starts: output of a tool, or
+  aborted run can take that much longer to close. When it passes, the
+  hook in progress is dropped and no other starts: output of a tool, or
   of a `ResumeDecision::Answer`, that had not been through every
   `on_after_tool_call_mut` is replaced by the `is_error` result `Tool
   result withheld: the run was aborted ({reason}) before its output was
@@ -366,7 +331,6 @@ and this project adheres to
   have decimals. Existing tools change without touching their code, so
   anything that compares or stores the schema, such as a snapshot test,
   sees the difference.
-
 - `ailoop-mcp`: on Windows, the MCP server and every process it starts end
   with the application, also when it is killed; before, a server that did
   not exit when its stdin closed was left running. Closing the connection
@@ -387,70 +351,222 @@ and this project adheres to
   `2025-11-25`. It brings two limits: a response in a line of more than
   16 MiB fails its request with an error, and so do `list_tools` and
   `discover_tools` when the server's list has more than 64 pages.
-- `ailoop-mcp`: with `rmcp` 3.17, `connect` fails with
-  `McpError::Service` when the server answers `initialize` with a protocol
-  version `rmcp` does not know, such as `2024-10-07` or a draft. Before,
-  it connected.
+- `ailoop-anthropic`: the `Display` text of `AnthropicError::Config` is now
+  `invalid configuration: {0}` (was `missing required configuration: {0}`),
+  and that of `AnthropicError::Json` is `malformed payload: {0}` (was
+  `malformed event payload: {0}`).
+
+### Fixed
+
+- `ailoop-anthropic`: `ReasoningEffort` no longer gets a 400 on current
+  Claude models. Claude 4.6 and later reject `thinking.budget_tokens`, so
+  they now receive `thinking: {"type":"adaptive"}` and
+  `output_config.effort`. `budget_tokens` is only sent to a closed list
+  of legacy models: Claude 4.5 and earlier (`claude-haiku-4-5`,
+  `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-opus-4-1`,
+  `claude-*-4-0`) and the `claude-3-*` family, in their bare, dated,
+  Vertex (`@`) and Bedrock (`anthropic.`) spellings. Any other id,
+  including unknown ones, is treated as adaptive.
+  `additional_params.output_config` is merged key by key into the
+  `output_config` the adapter builds, so `output_config.format` or
+  `task_budget` can be sent along with the typed `effort`; a key set on
+  both sides takes the `additional_params` value. Every other
+  `additional_params` key still replaces the typed value wholesale.
+- `ailoop-anthropic`: a stream cut off before Anthropic finished the
+  message no longer looks complete. Before, a body that stopped early
+  ended in `TurnFinished { reason: EndTurn }`. Now, if the stream ends
+  without `message_stop`, or `message_stop` arrives without a
+  `stop_reason` in an earlier `message_delta`, it fails with the new
+  `AnthropicError::Interrupted` instead of emitting `TurnFinished`. Its
+  `kind()` is `Interrupted` and `RetryingModel` treats it as transient.
+  Chunks received before the cut are still delivered.
+- A step aborted by cancelling the run or by its timeout no longer
+  throws away the results of its tool calls. A call that had already
+  returned keeps its result, also when it finished in the same
+  concurrent batch or when the abort lands in another call's
+  `on_after_tool_call*` hooks; the kept results go through those hooks
+  first, with a deadline (see "Changed" above). The call that was
+  running gets `the run was aborted ({reason}) while it ran; it may have
+  partly completed` instead of `Tool not run: the run was aborted
+  ({reason})`, which now only goes to calls that never started (a call
+  waiting for its turn, since tools that are not `concurrency_safe` run
+  one at a time). The call whose `after` hooks the abort lands in now
+  gets its `StreamChunk::ToolResult` too, so each call of a step gets
+  exactly one.
+- Cancelling the run is no longer taken for `RunControl::cancel_tool`
+  when it lands at the end of a call's `before` hooks: the call gets the
+  abort text and its `ToolResult` has `cancelled = false`.
+- A `backgroundable` tool that cancels its own token
+  (`ToolContext::cancellation`) without having been moved to the
+  background is now recorded as cancelled while it ran: the model reads
+  the `EngineStop::CancelledWhileRunning` text (by default `Tool cancelled
+  by the caller while running; it may have partly completed`) and its
+  `StreamChunk::ToolResult` has `cancelled: true`. Before, it read
+  `Background tool call cancelled by the caller; it may have partly
+  completed`.
+- `ailoop`: a resumed run that suspends again keeps the calls already
+  answered that come after the deferred one. Before, the new suspension
+  stored them as `CallState::Waiting`, so the next resume ran them: a call
+  with malformed arguments ran with `{}`, and one stopped with
+  `RunControl::cancel_tool` ran anyway.
+- `ailoop-mcp`: the progress an MCP server reports reaches the call again.
+  With `rmcp` 1.8 or later, which is what a new project resolved to, the
+  `progressToken` the adapter chose was overwritten before the request was
+  sent, so every `ToolProgress` of an MCP tool was dropped without a
+  warning. The adapter now uses the token that is actually sent.
 
 ### Migration
 
-- konor-kit style markers in seconds (`rate_limit:<seconds>`) become
-  `rate_limited:<ms>`, or `ScriptedError::of(ProviderErrorKind::RateLimited,
-  Some(delay))`.
+- `StreamChunk::TurnFinished` has a `model` field:
 
-From `ailoop-azure-openai` to `ailoop-openai`:
+  ```rust
+  // Before
+  yield StreamChunk::TurnFinished { reason, usage, service_tier: None };
+  if let StreamChunk::TurnFinished { reason, usage, service_tier } = &chunk {
+      record(reason, usage, service_tier);
+  }
 
-| Before (`ailoop-azure-openai`) | After (`ailoop-openai`) |
-| --- | --- |
-| `AzureOpenAIClient::new(endpoint, auth)` | `OpenAIClient::azure(endpoint, auth)` |
-| `AzureOpenAIClient::with_api_key(endpoint, key)` | `OpenAIClient::azure(endpoint, AzureAuth::ApiKey(key))` |
-| `AzureOpenAIClient::with_token(endpoint, token)` | `OpenAIClient::azure(endpoint, AzureAuth::Token(token))` |
-| `AzureOpenAIClient::with_provider(endpoint, p)` | `OpenAIClient::azure(endpoint, AzureAuth::provider(p))` |
-| `AzureOpenAIClient::from_env()` | `OpenAIClient::azure_from_env()` (same `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_TOKEN`) |
-| `AzureOpenAIAuth` | `AzureAuth` |
-| `AzureOpenAIChatModel` | `OpenAIChatModel` (`name()` is still `"azure-openai"`) |
-| `AzureOpenAIError` | `OpenAIError` |
-| `AzureOpenAIError::Status { status, body }` | `OpenAIError::Api { status, message, .. }` |
-| `AzureOpenAIApiErrorKind` | `OpenAIApiErrorKind` |
-| `TokenProvider::token() -> Result<String, AzureOpenAIError>` | `TokenProvider::token() -> Result<String, OpenAIError>` |
-| `ailoop_azure_openai::CachingTokenProvider` | `ailoop_openai::CachingTokenProvider` |
+  // After
+  yield StreamChunk::TurnFinished { reason, usage, service_tier: None, model: None };
+  if let StreamChunk::TurnFinished { reason, usage, service_tier, .. } = &chunk {
+      record(reason, usage, service_tier);
+  }
+  ```
 
-Kinds, as `OpenAIApiErrorKind` and as `ProviderError::kind()`:
+- An Anthropic refusal has its own variant:
 
-| `AzureOpenAIApiErrorKind` | `OpenAIApiErrorKind` | `ProviderErrorKind` |
-| --- | --- | --- |
-| `RateLimit` | `RateLimit` | `RateLimited` |
-| `InvalidRequest` | `InvalidRequest` | `InvalidRequest` |
-| `ContextOverflow` | `ContextOverflow` | `ContextOverflow` |
-| `ContentFilter` | `ContentFilter` | `ContentFilter` |
-| `Authentication` | `Authentication` | `Auth` |
-| `Permission` | `Permission` | `Permission` |
-| `NotFound` | `NotFound` | `Other` |
-| `DeploymentNotFound` | `ModelNotFound` | `ModelNotFound` |
-| `ServerError` | `ServerError` | `Unavailable` |
-| `Other(code)` | `Other(code)` | `Other` |
+  ```rust
+  // Before
+  FinishReason::Other(reason) if reason == "refusal" => show_refusal(),
+  // After
+  FinishReason::Refusal => show_refusal(),
+  ```
 
-```rust
-// Before
-use ailoop_azure_openai::{AzureOpenAIAuth, AzureOpenAIClient, AzureOpenAIError, TokenProvider};
+- `ReasoningEffort` for an alias of a legacy Anthropic model (Claude 4.5
+  or earlier). The same setting makes `Minimal` send
+  `{"type":"disabled"}` and `Budget(n)` send `n` to any model that still
+  accepts them:
 
-#[async_trait::async_trait]
-impl TokenProvider for Entra {
-    async fn token(&self) -> Result<String, AzureOpenAIError> { /* ... */ }
-}
-let client = AzureOpenAIClient::with_provider(endpoint, Entra::new());
-let model = client.model("my-deployment");
+  ```rust
+  // Before
+  let model = client.model("my-proxy-alias");
+  // After
+  use ailoop_anthropic::ThinkingMode;
+  let model = client.model("my-proxy-alias").thinking_mode(ThinkingMode::Budget);
+  ```
 
-// After
-use ailoop_openai::{AzureAuth, OpenAIClient, OpenAIError, TokenProvider};
+- Anthropic's exhausted credit has its own kind:
 
-#[async_trait::async_trait]
-impl TokenProvider for Entra {
-    async fn token(&self) -> Result<String, OpenAIError> { /* ... */ }
-}
-let client = OpenAIClient::azure(endpoint, AzureAuth::provider(Entra::new()));
-let model = client.model("my-deployment");
-```
+  ```rust
+  // Before
+  AnthropicError::Api { kind: AnthropicApiErrorKind::InvalidRequest, message, .. }
+      if message.contains("credit balance") => ask_to_add_credit(),
+  // After
+  AnthropicError::Api { kind: AnthropicApiErrorKind::InsufficientCredit, .. } => {
+      ask_to_add_credit()
+  }
+  // Or, for any provider:
+  if err.kind() == ProviderErrorKind::QuotaExhausted {
+      ask_to_add_credit();
+  }
+  ```
+
+- A Tokio runtime built by hand needs its timers to abort a run.
+  `#[tokio::main]` and `Runtime::new()` already enable them:
+
+  ```rust
+  // Before
+  let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+  // After
+  let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+  ```
+
+- An MCP server that only speaks a protocol version `rmcp` does not know
+  has to be updated; until then, `connect` returns an error to handle:
+
+  ```rust
+  // Before: connected to a server that answers "2024-10-07".
+  let connection = builder.connect().await?;
+  // After
+  let connection = match builder.connect().await {
+      Ok(connection) => connection,
+      Err(McpError::Service(message)) => return report_unusable_server(message),
+      Err(other) => return Err(other.into()),
+  };
+  ```
+
+- From `ailoop-azure-openai` to `ailoop-openai`:
+
+  ```toml
+  # Before
+  ailoop-azure-openai = "1.0.0-rc.7"
+  # After
+  ailoop-openai = "1.0.0-rc.8"
+  ```
+
+  ```rust
+  // Before
+  use ailoop_azure_openai::{AzureOpenAIAuth, AzureOpenAIClient, AzureOpenAIError, TokenProvider};
+
+  #[async_trait::async_trait]
+  impl TokenProvider for Entra {
+      async fn token(&self) -> Result<String, AzureOpenAIError> { /* ... */ }
+  }
+  let client = AzureOpenAIClient::with_provider(endpoint, Entra::new());
+  let model = client.model("my-deployment");
+
+  // After
+  use ailoop_openai::{AzureAuth, OpenAIClient, OpenAIError, TokenProvider};
+
+  #[async_trait::async_trait]
+  impl TokenProvider for Entra {
+      async fn token(&self) -> Result<String, OpenAIError> { /* ... */ }
+  }
+  let client = OpenAIClient::azure(endpoint, AzureAuth::provider(Entra::new()));
+  let model = client.model("my-deployment");
+  ```
+
+  | Before (`ailoop-azure-openai`) | After (`ailoop-openai`) |
+  | --- | --- |
+  | `AzureOpenAIClient::new(endpoint, auth)` | `OpenAIClient::azure(endpoint, auth)` |
+  | `AzureOpenAIClient::with_api_key(endpoint, key)` | `OpenAIClient::azure(endpoint, AzureAuth::ApiKey(key.into()))` |
+  | `AzureOpenAIClient::with_token(endpoint, token)` | `OpenAIClient::azure(endpoint, AzureAuth::Token(token.into()))` |
+  | `AzureOpenAIClient::with_provider(endpoint, p)` | `OpenAIClient::azure(endpoint, AzureAuth::provider(p))` |
+  | `AzureOpenAIClient::from_env()` | `OpenAIClient::azure_from_env()` (same `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_TOKEN`) |
+  | `AzureOpenAIClient::{ENDPOINT_ENV, API_KEY_ENV, TOKEN_ENV}` | `OpenAIClient::{AZURE_ENDPOINT_ENV, AZURE_API_KEY_ENV, AZURE_TOKEN_ENV}` |
+  | `AzureOpenAIAuth` | `AzureAuth` |
+  | `AzureOpenAIChatModel` | `OpenAIChatModel` (`name()` is still `"azure-openai"`) |
+  | `TokenProvider::token() -> Result<String, AzureOpenAIError>` | `TokenProvider::token() -> Result<String, OpenAIError>` |
+  | `ailoop_azure_openai::CachingTokenProvider` | `ailoop_openai::CachingTokenProvider` |
+  | `AzureOpenAIError` | `OpenAIError` |
+  | `AzureOpenAIError::Http(e)` | `OpenAIError::Unreachable { url, local, source, .. }` when no connection was made, `OpenAIError::Http(e)` otherwise |
+  | `AzureOpenAIError::Status { status, body }` | `OpenAIError::Api { status, message, .. }` |
+  | `AzureOpenAIError::Sse(e)` | `OpenAIError::Interrupted { .. }` when the connection failed, `OpenAIError::Sse(text)` otherwise |
+  | `AzureOpenAIApiErrorKind` | `OpenAIApiErrorKind` |
+  | `AzureOpenAIApiErrorKind::from_error_code(code)` | none; read `kind` from `OpenAIError::Api` or `OpenAIError::Provider` |
+
+  What each error kind becomes, as `OpenAIApiErrorKind` and as the new
+  `ProviderError::kind()`:
+
+  | `AzureOpenAIApiErrorKind` | `OpenAIApiErrorKind` | `ProviderErrorKind` |
+  | --- | --- | --- |
+  | `RateLimit` | `RateLimit` | `RateLimited` |
+  | `InvalidRequest` | `InvalidRequest` | `InvalidRequest` |
+  | `ContextOverflow` | `ContextOverflow` | `ContextOverflow` |
+  | `ContentFilter` | `ContentFilter` | `ContentFilter` |
+  | `Authentication` | `Authentication` | `Auth` |
+  | `Permission` | `Permission` | `Permission` |
+  | `NotFound`, when the message names the model or deployment | `ModelNotFound` | `ModelNotFound` |
+  | `NotFound`, otherwise | `NotFound` | `Other` |
+  | `DeploymentNotFound` | `ModelNotFound` | `ModelNotFound` |
+  | `ServerError` | `ServerError` | `Unavailable` |
+  | `Other("insufficient_quota")` | `QuotaExceeded` | `QuotaExhausted` |
+  | `Other(code)`, when the status says more | the kind of the status, such as `InvalidRequest` for a 400 | the matching kind |
+  | `Other(code)`, otherwise | `Other(code)` | `Other` |
+
+  A request with images or tools that the deployment does not support,
+  which used to be `InvalidRequest` or `Other`, is `UnsupportedImages` or
+  `UnsupportedTools`, with the kind `Unsupported(Capability)`.
 
 ## [1.0.0-rc.7] — 2026-11-04
 
