@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["llm", "ai", "agent", "anthropic", "openai"]
 categories = ["api-bindings", "asynchronous"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 ailoop-core.workspace = true
 ailoop-history.workspace = true

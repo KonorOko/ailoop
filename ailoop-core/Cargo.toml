@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["llm", "ai", "agent", "sdk"]
 categories = ["api-bindings", "asynchronous"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 testing = []
 
