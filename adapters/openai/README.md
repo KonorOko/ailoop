@@ -20,6 +20,11 @@ Ollama, LM Studio, vLLM, llama.cpp.
   quota exhausted, model without image/tool support, model not found,
   content filter, context overflow, response cut off
 
+`ailoop-openai` replaces `ailoop-azure-openai`, whose last version is
+`1.0.0-rc.7`. Azure OpenAI is now `OpenAIClient::azure`; the
+[changelog](https://github.com/KonorOko/ailoop/blob/v1.0.0-rc.8/CHANGELOG.md#100-rc8--2026-12-29)
+has the migration guide.
+
 ```toml
 [dependencies]
 ailoop = "1.0.0-rc.7"
