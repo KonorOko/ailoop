@@ -6,7 +6,7 @@ use ailoop_core::{
 };
 use ailoop_history::{ConversationSnapshot, History, HistoryBuilder};
 use ailoop_prompts::{Prompt, PromptSection};
-use ailoop_tools::{ToolDyn, ToolRegistry, UsageSink};
+use ailoop_tools::{ToolDyn, ToolRegistry, ToolRegistryError, UsageSink};
 use futures::{Stream, StreamExt, stream::BoxStream};
 use serde_json::Value;
 use std::{
@@ -1503,12 +1503,13 @@ impl<M: CompletionModel> ConversationBuilder<M> {
         if let Some(initial_active) = self.initial_active {
             tools.deactivate_all();
             for name in initial_active {
-                // `activate` errors only on unknown names; the
-                // documented contract is to silently skip names not in
-                // the (capability-filtered) catalog so that
-                // `initial_active_tools` composes cleanly with
-                // `capabilities`.
-                let _ = tools.activate(&name);
+                // Names outside the (capability-filtered) catalog are
+                // skipped so that `initial_active_tools` composes
+                // cleanly with `capabilities`.
+                match tools.activate(&name) {
+                    Ok(()) | Err(ToolRegistryError::NotFound(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
 

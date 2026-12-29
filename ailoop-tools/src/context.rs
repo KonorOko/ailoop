@@ -302,7 +302,10 @@ impl ProgressSink {
         if let Some(inner) = &self.inner
             && inner.open.load(Ordering::Acquire)
         {
-            let _ = inner.sender.try_send((inner.call_id.clone(), progress));
+            inner
+                .sender
+                .try_send((inner.call_id.clone(), progress))
+                .ok();
         }
     }
 }

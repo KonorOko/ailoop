@@ -7,7 +7,6 @@
 //! assistant turn, and history is extended exactly once.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use ailoop::{Conversation, History, Message, RunStartInfo, ToolDefinition, ToolResultContent};
 use ailoop_core::testing::ScriptedModel;
@@ -190,7 +189,6 @@ async fn run_returns_ok_with_aborted_finish_reason_on_timeout() {
     // Sanity: the BlockingModel struct exists for documentation only;
     // suppress dead-code warnings.
     let _ = std::marker::PhantomData::<BlockingModel>;
-    let _ = Duration::from_millis(1);
 
     let outcome = chat.run("hi").await.expect("aborted run is not Err");
 

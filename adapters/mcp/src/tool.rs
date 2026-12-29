@@ -216,7 +216,7 @@ mod tests {
         };
         tokio::spawn(async move {
             let running = server.serve(server_io).await.expect("server handshake");
-            let _ = running.waiting().await;
+            running.waiting().await.expect("server task");
         });
         let progress = ProgressRouter::default();
         let client = progress
