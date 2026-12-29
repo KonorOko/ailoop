@@ -971,6 +971,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn summarize_strategy_keeps_a_result_with_its_call() {
+        let model = Arc::new(ScriptedModel::new([summary_turn("summary")]));
+        let strategy = SummarizeStrategy::new(model);
+
+        let messages = vec![
+            Message::user("turn 1 q"),
+            Message::assistant_text("turn 1 a"),
+            Message::user("turn 2 q"),
+            tool_call("c1"),
+            tool_result("c1"),
+            Message::assistant_text("turn 2 a"),
+        ];
+        let pinned = unpinned(messages.len());
+
+        let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
+
+        assert_eq!(out.messages[1..], messages[2..]);
+    }
+
     #[test]
     fn flatten_for_summary_renders_tool_blocks_as_text() {
         let call = Message::Assistant {

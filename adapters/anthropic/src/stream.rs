@@ -1060,4 +1060,57 @@ mod tests {
             FinishReason::Other("pause_turn".into())
         );
     }
+
+    #[tokio::test]
+    async fn thinking_and_signature_on_the_block_start_reach_consumer() {
+        let mut events = vec![
+            start("claude-opus-5-5"),
+            ok(AnthropicEvent::ContentBlockStart {
+                index: 0,
+                content_block: AnthropicBlock::Thinking {
+                    thinking: "so".into(),
+                    signature: "sig-start".into(),
+                },
+            }),
+            ok(AnthropicEvent::ContentBlockStop { index: 0 }),
+        ];
+        events.extend(stop("end_turn"));
+        let chunks = run(events).await;
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [
+                    StreamChunk::ReasoningDelta { delta },
+                    StreamChunk::ReasoningFinished { signature: Some(signature) },
+                    StreamChunk::TurnFinished { .. },
+                ] if delta == "so" && signature == "sig-start"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_block_type_emits_nothing() {
+        let block: AnthropicBlock = serde_json::from_value(json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": {},
+        }))
+        .unwrap();
+        let mut events = vec![
+            start("claude-opus-5-5"),
+            ok(AnthropicEvent::ContentBlockStart {
+                index: 0,
+                content_block: block,
+            }),
+            ok(AnthropicEvent::ContentBlockStop { index: 0 }),
+        ];
+        events.extend(stop("end_turn"));
+        let chunks = run(events).await;
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::TurnFinished { .. }]),
+            "{chunks:?}"
+        );
+    }
 }

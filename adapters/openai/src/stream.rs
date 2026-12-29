@@ -415,6 +415,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_repeated_in_each_fragment_does_not_reopen_the_call() {
+        let (chunks, err) = collect(vec![
+            chunk(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"w","arguments":"{\"p\":"}}]}}]}"#,
+            ),
+            chunk(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"w","arguments":"1}"}}]}}]}"#,
+            ),
+            chunk(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
+        ])
+        .await;
+        assert!(err.is_none());
+        let started = chunks
+            .iter()
+            .filter(|c| matches!(c, StreamChunk::ToolCallStarted { .. }))
+            .count();
+        assert_eq!(started, 1, "{chunks:?}");
+        assert!(
+            chunks.iter().any(|c| matches!(
+                c,
+                StreamChunk::ToolCallFinished { call_id, args, .. }
+                    if call_id == "c" && *args == json!({"p": 1})
+            )),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn truncated_arguments_are_malformed() {
         let (chunks, _) = collect(vec![
             chunk(

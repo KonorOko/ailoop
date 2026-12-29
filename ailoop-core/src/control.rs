@@ -406,8 +406,6 @@ impl RunControl {
     /// a user message. Nothing caps how many calls run in the
     /// background: that is the caller's to limit.
     pub fn background_tool(&self, call_id: &str) -> bool {
-        // Held throughout: released in between, `cancel_tool` could succeed on
-        // a call that is then moved.
         let mut calls = self.calls();
         if calls
             .get(call_id)
@@ -874,6 +872,50 @@ mod tests {
         let _on_moved = control.register_background("a".into(), CancellationToken::new());
         assert!(control.cancel_tool("a"));
         assert!(!control.background_tool("a"));
+    }
+
+    #[test]
+    fn a_call_cancelled_and_moved_at_once_takes_only_one_of_the_two() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const ROUNDS: usize = 2_000;
+        let runs: Arc<Vec<_>> = Arc::new(
+            (0..ROUNDS)
+                .map(|_| {
+                    let control = RunControl::new();
+                    control.register_call("a".into(), CancellationToken::new());
+                    control.register_background("a".into(), CancellationToken::new());
+                    control
+                })
+                .collect(),
+        );
+        let barrier = Arc::new(Barrier::new(2));
+        let canceller = {
+            let (runs, barrier) = (runs.clone(), barrier.clone());
+            thread::spawn(move || {
+                runs.iter()
+                    .map(|control| {
+                        barrier.wait();
+                        control.cancel_tool("a")
+                    })
+                    .collect::<Vec<bool>>()
+            })
+        };
+        let moved: Vec<bool> = runs
+            .iter()
+            .map(|control| {
+                barrier.wait();
+                control.background_tool("a")
+            })
+            .collect();
+        let cancelled = canceller.join().unwrap();
+        for (round, (moved, cancelled)) in moved.iter().zip(&cancelled).enumerate() {
+            assert_ne!(
+                moved, cancelled,
+                "round {round}: exactly one of the two takes the call"
+            );
+        }
     }
 
     #[test]

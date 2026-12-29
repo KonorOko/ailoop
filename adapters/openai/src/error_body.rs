@@ -545,6 +545,13 @@ mod tests {
     }
 
     #[test]
+    fn azure_missing_deployment_is_model_not_found_without_its_code() {
+        let body =
+            r#"{"error":{"code":"404","message":"The requested deployment was not found."}}"#;
+        assert_eq!(kind_of(404, body, ALL), OpenAIApiErrorKind::ModelNotFound);
+    }
+
+    #[test]
     fn azure_content_filter() {
         let body = r#"{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","type":null,"param":"prompt","code":"content_filter","status":400,"innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#;
         assert_eq!(kind_of(400, body, ALL), OpenAIApiErrorKind::ContentFilter);
