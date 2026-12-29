@@ -1986,7 +1986,14 @@ fn run_engine<'a, M: CompletionModel>(
                             let content = guard.stopped.result(&name, &EngineStop::CancelledBeforeRun);
                             Some((id, content, true))
                         }
-                        _ => None,
+                        PendingCall::Answered { id, content } => {
+                            tools_result.push(UserBlock::tool_result(id, content));
+                            None
+                        }
+                        PendingCall::Run { .. } | PendingCall::Decided { .. } => None,
+                        PendingCall::Cancelled { .. }
+                        | PendingCall::Backgrounded { .. }
+                        | PendingCall::Hooked { .. } => None,
                     };
                     if let Some((id, content, cancelled)) = answer {
                         let mut chunk = tool_result_chunk(&run_id, &step_id, &id, &content, cancelled);

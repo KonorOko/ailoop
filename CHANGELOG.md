@@ -63,6 +63,12 @@ and this project adheres to
   `progressToken` the adapter chose was overwritten before the request was
   sent, so every `ToolProgress` of an MCP tool was dropped without a
   warning. The adapter now uses the token that is actually sent.
+- `ailoop`: a resumed run that suspends again keeps the calls already
+  answered that come after the deferred one. Before, the new suspension
+  stored them as `CallState::Waiting`, so the next resume ran them: a call
+  with malformed arguments ran with `{}`, and one stopped with
+  `RunControl::cancel_tool` ran anyway. If the run aborted at that point,
+  the history recorded them as not run instead of with their result.
 
 ### Added
 
