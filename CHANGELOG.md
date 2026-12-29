@@ -18,9 +18,11 @@ which is removed. The breaking changes affect code that builds or fully
 destructures `StreamChunk::TurnFinished`, that matches Anthropic's
 `"refusal"` stop reason or its exhausted-credit error, that sends a
 `ReasoningEffort` to an Anthropic model under an alias or relies on what
-`Minimal` and `Budget(n)` send, that aborts runs on a Tokio runtime
+`Minimal` and `Budget(n)` send, that passes a huge `timeout` such as
+`Duration::MAX` to mean "no limit", that aborts runs on a Tokio runtime
 without timers, that connects to an MCP server with a protocol version
-`rmcp` does not know, or that uses Azure OpenAI. The MSRV is still 1.88.
+`rmcp` does not know, or that uses Azure OpenAI. A project that stays on
+1.0.0-rc.7 has to pin every `ailoop` crate. The MSRV is still 1.88.
 Every entry describes the change against 1.0.0-rc.7; the Migration
 section at the end has the before/after snippets.
 
@@ -62,11 +64,10 @@ section at the end has the before/after snippets.
   real adapter classifies the kind: `network`, `rate_limited`,
   `unavailable` and `interrupted` are transient, with an optional
   `:<ms>` delay in milliseconds, and the rest are permanent.
-  `ScriptedError::of(kind, Option<Duration>)` writes the marker. The
-  older `permanent`, `transient[:<ms>]` and `context_overflow` anywhere
-  in the message still work.
-  A message that starts with one of the new markers used to be permanent
-  and is now classified by it.
+  `ScriptedError::of(kind, Option<Duration>)` writes the marker. In a
+  message that does not start with a marker, the older `permanent`,
+  `transient[:<ms>]` and `context_overflow` still work anywhere; one that
+  does is classified by the marker alone (see "Changed" below).
 - New crate `ailoop-openai`: a Chat Completions adapter for OpenAI,
   Azure OpenAI and the servers that speak the same API, such as
   OpenRouter, Ollama, LM Studio, vLLM and llama.cpp. It streams text,
@@ -99,7 +100,10 @@ section at the end has the before/after snippets.
     `ModelCapabilities::new`. Nothing is inferred from the model's name.
   - `OpenAIError` implements `ProviderError::kind()`. A connection
     failure is `Network`, and `OpenAIClient::is_local()` tells a local
-    server that is not running apart from a missing network. Quota and
+    server that is not running apart from a missing network. A failed
+    connection to a local or private address (`OpenAIError::Unreachable`
+    with `local: true`) is `Permanent`, so `RetryingModel` does not retry
+    it; to any other address it is transient. Quota and
     credit errors (OpenAI's `insufficient_quota`, OpenRouter's 402) are
     `QuotaExhausted`, and "does not support images/tools" is
     `Unsupported(Capability)`. The retry delay comes from `Retryable`,
@@ -265,10 +269,18 @@ section at the end has the before/after snippets.
   message (on an `invalid_request_error`, a `permission_error` or an
   unknown type). Its kind is `QuotaExhausted` and it is `Permanent`;
   before, it was a plain `InvalidRequest`, `Permission` or `Other`.
-- Aborting a run whose step keeps tool results needs the Tokio runtime's
-  timers (`enable_time`), also without a `timeout`, because the `after`
-  hooks of those results now run under a deadline (see "Changed" below).
-  On a runtime built without them, that abort panics.
+- A `timeout` too large to add to the current time, such as
+  `Duration::MAX`, panics with `overflow when adding duration to instant`
+  when the run's stream is first polled. Before, it worked as "no limit".
+  This applies to `RunOptions::timeout`, `RunConfig::timeout` and the
+  `timeout` a `SubAgentTool` gives its child runs
+  (`SubAgentConfig::timeout`). Leave `timeout` unset for no limit.
+- Aborting a run can need the Tokio runtime's timers (`enable_time`), also
+  without a `timeout`: when results still have `after` hooks to run, those
+  hooks now run under a deadline (see "Changed" below). On a runtime built
+  without timers, such an abort can panic, for example when a middleware
+  is set and one call of a concurrent batch had already returned. An
+  abort with no `after` hooks left to run does not need them.
 - `ailoop-mcp`: `connect` fails with `McpError::Service` when the server
   answers `initialize` with a protocol version `rmcp` does not know, such
   as `2024-10-07` or a draft. Before, it connected.
@@ -283,7 +295,30 @@ section at the end has the before/after snippets.
     `OpenAIError::Api`, with up to 2000 characters of the body as
     `message`.
   - A stream cut off early fails with `OpenAIError::Interrupted`, which
-    is retryable, instead of ending in `TurnFinished`.
+    is retryable. Before, one that just ended gave `TurnFinished`, and one
+    whose connection failed gave `AzureOpenAIError::Sse`, which was
+    permanent.
+  - Visible reasoning is no longer ignored: `reasoning_content` in a delta
+    arrives as `ReasoningDelta` and `ReasoningFinished`, and
+    `new_messages`, and so the history, gains a `Reasoning` block. It is
+    still not sent back to the server.
+  - A turn with tool calls that the server closes with
+    `finish_reason: "stop"` ends in `FinishReason::ToolUse`; before, in
+    `EndTurn`.
+  - A tool call still open when `[DONE]` arrives without a
+    `finish_reason` gets its `ToolCallFinished`, and the turn ends in
+    `ToolUse`. Before, the call was never closed and the turn ended in
+    `EndTurn`.
+  - A failed connection to a local or private address, such as a gateway
+    on the internal network, is `OpenAIError::Unreachable { local: true,
+    .. }` and `Permanent`, so `RetryingModel` no longer retries it.
+    Before, it was transient, as it still is for any other address.
+  - The errors' `Display` texts change: `Azure OpenAI API error (…)` is
+    `API error (…)`, `Azure OpenAI error event (…)` is `error event in
+    stream (…)`, `missing required configuration: …` is `invalid
+    configuration: …`, `malformed event payload: …` is `malformed
+    payload: …`, and a failed connection is `could not reach {url}: …`
+    instead of `HTTP request failed: …`.
   - The output limit is sent as `max_completion_tokens`, which Azure
     documents as replacing the deprecated `max_tokens`. Go back with
     `max_tokens_field(MaxTokensField::MaxTokens)`.
@@ -296,13 +331,27 @@ section at the end has the before/after snippets.
 - `ailoop-azure-openai` is removed from the workspace. Azure OpenAI is
   now `OpenAIClient::azure` in `ailoop-openai`; see the migration notes
   below. Version `1.0.0-rc.7` of `ailoop-azure-openai` stays on
-  crates.io.
+  crates.io, but it stops compiling (`E0063`, a missing `model` field)
+  once cargo resolves its `ailoop-core` to 1.0.0-rc.8, which its
+  requirement accepts, so staying on it takes pinning every `ailoop`
+  crate (see "Migration" below).
 
 ### Changed
 
-- A run cancelled (or timed out) during a step that would suspend now
-  ends as aborted instead of suspended: the step's deferred and pending
-  calls get the abort's `not run` text.
+- `ScriptedError`: a message that starts with a marker (see "Added" above)
+  is classified by it, whatever the rest says. Before, only `permanent`,
+  `transient[:<ms>]` and `context_overflow` counted, anywhere in the
+  message. So `"network"` and `"network: permanent failure"` were
+  permanent and are now transient, `"auth: transient"`,
+  `"other: transient:5"` and `"context_overflow: transient"` were
+  transient and are now permanent, and `"auth: context_overflow"` is no
+  longer a context overflow.
+- A run cancelled (or timed out) once the batch with a deferred call has
+  finished, but before the run suspends, now ends as aborted instead of
+  suspended: the step's deferred and pending calls get the abort's
+  `not run` text. This happens, for example, when the run is cancelled on
+  receiving the `ToolResult` of another call of that batch. Cancelling
+  earlier, such as inside the hook that defers, already aborted the run.
 - The results an aborted step keeps go through their
   `on_after_tool_call_mut` and `on_after_tool_call` hooks, once each and
   in the model's order, before they reach the history and the
@@ -396,8 +445,11 @@ section at the end has the before/after snippets.
   gets its `StreamChunk::ToolResult` too, so each call of a step gets
   exactly one.
 - Cancelling the run is no longer taken for `RunControl::cancel_tool`
-  when it lands at the end of a call's `before` hooks: the call gets the
-  abort text and its `ToolResult` has `cancelled = false`.
+  when it lands after a call's result and before the next call's turn, for
+  example on receiving that `ToolResult`. The next call read `Tool not
+  run: cancelled by the caller`; now it gets the abort text, `Tool not
+  run: the run was aborted ({reason})`, and its `ToolResult` has
+  `cancelled = false`.
 - A `backgroundable` tool that cancels its own token
   (`ToolContext::cancellation`) without having been moved to the
   background is now recorded as cancelled while it ran: the model reads
@@ -416,6 +468,10 @@ section at the end has the before/after snippets.
   `progressToken` the adapter chose was overwritten before the request was
   sent, so every `ToolProgress` of an MCP tool was dropped without a
   warning. The adapter now uses the token that is actually sent.
+- `#[ailoop_tool]` compiles in a crate with `#![forbid(unused_variables)]`.
+  Before, the code it generated had an `#[allow(unused_variables)]`, which
+  failed with `error[E0453]: allow(unused_variables) incompatible with
+  previous forbid`.
 
 ### Migration
 
@@ -471,6 +527,16 @@ section at the end has the before/after snippets.
   if err.kind() == ProviderErrorKind::QuotaExhausted {
       ask_to_add_credit();
   }
+  ```
+
+- A run without a time limit leaves `timeout` unset. The same goes for
+  `RunConfig::timeout` (`None`) and `SubAgentConfig::timeout`:
+
+  ```rust
+  // Before
+  let options = RunOptions::new().timeout(Duration::MAX);
+  // After
+  let options = RunOptions::new();
   ```
 
 - A Tokio runtime built by hand needs its timers to abort a run.
@@ -569,6 +635,37 @@ section at the end has the before/after snippets.
   A request with images or tools that the deployment does not support,
   which used to be `InvalidRequest` or `Other`, is `UnsupportedImages` or
   `UnsupportedTools`, with the kind `Unsupported(Capability)`.
+
+  The table holds when the HTTP status agrees with the code. Otherwise a
+  401, 403, 404, 413, 429 or 5xx wins over the code: a 401 with
+  `PermissionDenied` is `Authentication`, and a 404 with `BadRequest` is
+  `NotFound`. Only an exhausted quota, a context overflow and unsupported
+  images or tools are recognised before the status. An error that arrives
+  mid-stream has no status, so one the adapter does not recognise is
+  `Other` and is retried. That includes `code: "NotFound"` and an error
+  with only `type: "invalid_request_error"`, which used to be permanent.
+
+- To stay on 1.0.0-rc.7, with or without `ailoop-azure-openai`, keep your
+  `Cargo.lock` or pin every `ailoop` crate it resolves, the transitive
+  ones too. The published crates ask for `ailoop-core = "1.0.0-rc.7"`,
+  which also accepts 1.0.0-rc.8, so with a new resolution or a `cargo
+  update` they stop compiling (`E0063` or `E0027`, a missing `model`
+  field), even when `ailoop` itself is pinned. Pin `ailoop-anthropic` and
+  `ailoop-mcp` the same way if you use them:
+
+  ```toml
+  # Before
+  ailoop = "1.0.0-rc.7"
+  ailoop-azure-openai = "1.0.0-rc.7"
+  # After
+  ailoop = "=1.0.0-rc.7"
+  ailoop-azure-openai = "=1.0.0-rc.7"
+  ailoop-core = "=1.0.0-rc.7"
+  ailoop-derive = "=1.0.0-rc.7"
+  ailoop-history = "=1.0.0-rc.7"
+  ailoop-prompts = "=1.0.0-rc.7"
+  ailoop-tools = "=1.0.0-rc.7"
+  ```
 
 ## [1.0.0-rc.7] — 2026-11-04
 
