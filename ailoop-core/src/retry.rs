@@ -177,7 +177,6 @@ fn compute_delay(cfg: &RetryConfig, attempt: u32, retry_after: Option<Duration>)
 }
 
 fn exponential(base: Duration, max: Duration, attempt: u32) -> Duration {
-    // attempt is 1-based on the first retry, so 2^(attempt - 1).
     let shift = attempt.saturating_sub(1).min(20);
     let factor: u128 = 1u128 << shift;
     let nanos = base.as_nanos().saturating_mul(factor);
@@ -360,9 +359,6 @@ mod tests {
 
     #[tokio::test]
     async fn mid_stream_errors_are_not_retried() {
-        // The setup call succeeds; the stream then yields one chunk and
-        // a transient-looking error. RetryingModel must not reissue the
-        // request — the engine has already consumed deltas.
         let inner = CountingModel::new(vec![
             Ok(vec![
                 Ok(StreamChunk::TextDelta {
