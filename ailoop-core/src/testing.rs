@@ -297,8 +297,6 @@ impl CompletionModel for ScriptedModel {
         &self,
         _req: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamChunk, Self::Error>>, Self::Error> {
-        // Poisoning only means another thread panicked mid-update; the
-        // queue itself is still consistent.
         let next = self
             .scripts
             .lock()
@@ -467,7 +465,6 @@ mod tests {
 
     #[test]
     fn markers_only_count_at_the_start_as_a_whole_word() {
-        // Would match two markers with `contains`.
         let err = ScriptedError("permanent network failure".into());
         assert_eq!(err.kind(), ProviderErrorKind::Other);
         assert_eq!(err.retry_classification(), RetryClassification::Permanent);
@@ -496,5 +493,29 @@ mod tests {
         let err = ScriptedError("summary failed: context_overflow".into());
         assert_eq!(err.kind(), ProviderErrorKind::ContextOverflow);
         assert!(err.is_context_overflow());
+    }
+
+    #[tokio::test]
+    async fn scripted_model_keeps_its_turns_after_a_poisoned_lock() {
+        let model = ScriptedModel::new([vec![StreamChunk::TextDelta {
+            delta: "queued".into(),
+        }]]);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = model.scripts.lock().unwrap();
+                    panic!("poisons the lock");
+                })
+                .join()
+        })
+        .expect_err("the thread panics");
+        assert!(model.scripts.is_poisoned());
+
+        let stream = model
+            .chat_stream(ChatRequest::new(vec![], 0))
+            .await
+            .unwrap();
+        let chunks: Vec<_> = stream.collect().await;
+        assert_eq!(chunks.len(), 1);
     }
 }

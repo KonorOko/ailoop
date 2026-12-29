@@ -93,7 +93,6 @@ use crate::RunConfig;
     reason = "default hook bodies are no-ops that ignore their arguments"
 )]
 pub trait ChatMiddleware: Send + Sync {
-    // chat
     /// Fired once per run before any provider call. Return
     /// [`HookAction::Terminate`] to abort early; the engine surfaces
     /// the reason as [`crate::FinishReason::Aborted`] and still fires
@@ -278,7 +277,6 @@ pub trait ChatMiddleware: Send + Sync {
     /// up. There is no usage or message list; the run did not finish.
     fn on_run_dropped(&self, run_id: &RunId) {}
 
-    // tools
     /// Fired before the engine invokes a tool. Return
     /// [`ToolDecision::Skip`] to feed a synthesized error result back
     /// to the model without running the tool,

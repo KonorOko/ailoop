@@ -725,7 +725,6 @@ mod tests {
         assert_eq!(value["ToolCall"]["call_id"], "c1");
         assert!(value["ToolCall"].get("id").is_none());
 
-        // Snapshots written before 1.0.0-rc.4 used `id`.
         let legacy = json!({"ToolCall": {"id": "c1", "name": "fetch", "args": {}}});
         let block: AssistantBlock = serde_json::from_value(legacy).unwrap();
         assert_eq!(block, AssistantBlock::tool_call("c1", "fetch", json!({})));

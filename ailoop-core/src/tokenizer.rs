@@ -59,17 +59,10 @@ pub trait Tokenizer: Send + Sync {
                                     ToolResultBlock::Text { text } => {
                                         total += self.count_text(text);
                                     }
-                                    // Image blocks contribute 0 in the
-                                    // default impl. CharTokenizer cannot
-                                    // estimate image tokens; calibrated
-                                    // tokenizers drift toward the truth
-                                    // via the Usage feedback loop.
                                     ToolResultBlock::Image { .. } => {}
                                 }
                             }
                         }
-                        // Image / Document contribute 0 in the default
-                        // impl. See the comment above for the rationale.
                         UserBlock::Image { .. } | UserBlock::Document { .. } => {}
                     }
                 }
@@ -151,7 +144,7 @@ mod tests {
         let t = CharTokenizer;
         assert_eq!(t.count_text(""), 0);
         assert_eq!(t.count_text("abcd"), 1);
-        assert_eq!(t.count_text("hello world"), 2); // 11 / 4 = 2
+        assert_eq!(t.count_text("hello world"), 2);
     }
 
     #[test]
@@ -164,7 +157,6 @@ mod tests {
                 UserBlock::tool_result("call_42", ToolResultContent::text("ok done")),
             ],
         };
-        // text(4) + call_id(1) + tool_result text(2) = 7
         assert_eq!(t.count_message(&msg), 7);
     }
 
@@ -183,6 +175,15 @@ mod tests {
             ],
         };
         assert_eq!(t.count_message(&msg), 0);
+        assert_eq!(t.count_message(&msg), 0);
+
+        let result = crate::ToolResultContent::image(Source::Url {
+            url: "https://example.com/y.png".into(),
+        });
+        let msg = Message::User {
+            blocks: vec![UserBlock::tool_result("call_1", result)],
+        };
+        assert_eq!(t.count_message(&msg), 1, "only the call id counts");
     }
 
     #[test]
@@ -201,9 +202,6 @@ mod tests {
                 },
             ],
         };
-        // text(2) + tool_call: id(1) + name(1) + args.to_string()=`{"k":"v"}`(1)
-        //   + reasoning(2) + signature(2) + redacted(1)
-        // = 2 + 1 + 1 + 1 + 2 + 2 + 1 = 10
         assert_eq!(t.count_message(&msg), 10);
     }
 
