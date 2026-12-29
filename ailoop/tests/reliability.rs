@@ -193,6 +193,32 @@ async fn no_timeout_or_cancellation_leaves_run_unaffected() {
 }
 
 #[tokio::test]
+async fn timeout_too_large_for_a_deadline_never_elapses() {
+    let model = ScriptedModel::new([vec![StreamChunk::TurnFinished {
+        reason: FinishReason::EndTurn,
+        usage: Usage::default(),
+        service_tier: None,
+        model: None,
+    }]]);
+    let registry = ToolRegistry::new();
+    let mut config = RunConfig::default();
+    config.timeout = Some(Duration::MAX);
+
+    let stream = run_chat(&model, vec![Message::user("hi")], &registry, config)
+        .await
+        .expect("run_chat should start");
+    let chunks: Vec<_> = stream.collect().await;
+
+    match run_finished(&chunks) {
+        StreamChunk::RunFinished { reason, .. } => assert!(
+            matches!(reason, FinishReason::EndTurn),
+            "expected EndTurn, got {reason:?}"
+        ),
+        other => panic!("expected RunFinished, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn cancellation_wins_over_timeout_when_both_configured() {
     let token = CancellationToken::new();
     token.cancel();

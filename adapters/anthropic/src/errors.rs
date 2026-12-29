@@ -56,8 +56,8 @@ pub enum AnthropicApiErrorKind {
     /// Permanent unless the caller compacts and retries explicitly.
     RequestTooLarge,
     /// `api_error` — generic server-side failure with no further
-    /// classification. Treated as transient. Named like the Azure
-    /// adapter's `AzureOpenAIApiErrorKind::ServerError` rather than
+    /// classification. Treated as transient. Named like the OpenAI
+    /// adapter's `OpenAIApiErrorKind::ServerError` rather than
     /// after the wire string, which would read as "any API error".
     ServerError,
     /// Forward-compatibility variant for any future `error.type`

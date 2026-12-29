@@ -85,7 +85,7 @@ pub enum Capability {
 /// error.
 ///
 /// Implemented by each adapter's error type (`AnthropicError`,
-/// `AzureOpenAIError`). [`kind`](Self::kind) is the primitive and the
+/// `OpenAIError`). [`kind`](Self::kind) is the primitive and the
 /// other methods derive from it, so an adapter only implements `kind`.
 /// Every method has a conservative default, so an adapter that cannot
 /// classify anything implements the trait with an empty body and

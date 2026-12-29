@@ -1208,7 +1208,9 @@ fn run_engine<'a, M: CompletionModel>(
         None => UsageSink::new(),
     };
     let stream = try_stream! {
-        let deadline: Deadline = config.timeout.map(|d| (tokio::time::Instant::now() + d, d));
+        let deadline: Deadline = config
+            .timeout
+            .and_then(|d| Some((tokio::time::Instant::now().checked_add(d)?, d)));
         let mut abort_fut: AbortFuture = build_abort_future(deadline, config.cancellation.clone());
         let guard = RunGuard::new(
             config.middlewares.clone(),
