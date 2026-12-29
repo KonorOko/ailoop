@@ -95,8 +95,6 @@ impl ModelId {
             return None;
         }
         let major = parts.next()?.parse().ok()?;
-        // A minor version is one or two digits; an 8-digit segment is a
-        // snapshot date (`claude-sonnet-4-20250514` is Sonnet 4.0).
         let minor = parts
             .next()
             .filter(|p| (1..=2).contains(&p.len()))
@@ -150,9 +148,7 @@ pub(crate) fn lower(effort: ReasoningEffort, shape: Shape) -> Option<Lowered> {
         }
         Shape::Adaptive { xhigh } => {
             let level = match effort {
-                // Adaptive models cannot switch thinking off (several
-                // reject `disabled` with a 400), so Minimal asks for the
-                // least thinking instead.
+                // Some reject `disabled`: https://platform.claude.com/docs/en/api/errors#thinking-cannot-be-disabled
                 ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
                 ReasoningEffort::Medium => "medium",
                 ReasoningEffort::High => "high",

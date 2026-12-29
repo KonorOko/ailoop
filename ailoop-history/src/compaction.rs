@@ -130,10 +130,6 @@ impl CompactionStrategy for TruncateStrategy {
 
         let mut start = messages.len() - preserve_n_last;
 
-        // Walk the cut backwards until messages[start] is a safe boundary:
-        // a User message whose blocks contain no ToolResult. Otherwise we'd
-        // strand a ToolResult from its corresponding ToolCall in the
-        // Assistant message we're about to drop, which the provider rejects.
         while start > 0 && !is_safe_start(&messages[start]) {
             start -= 1;
         }
@@ -141,10 +137,6 @@ impl CompactionStrategy for TruncateStrategy {
         let mut out_messages = Vec::with_capacity(messages.len());
         let mut out_pinned = Vec::with_capacity(messages.len());
 
-        // Pinned messages from the dropped prefix survive at their
-        // original relative position. The caller is responsible for
-        // pinning ToolCall/ToolResult pairs together — see
-        // `History::pin_with_tool_result`.
         for (i, msg) in messages.iter().enumerate().take(start) {
             if pinned[i] {
                 out_messages.push(msg.clone());
@@ -316,17 +308,9 @@ where
     where
         M::Error: ProviderError,
     {
-        // The summary sent with the next request, and those set aside
-        // because they did not fit next to the following message.
         let mut carried: Option<String> = None;
         let mut set_aside: Vec<String> = Vec::new();
-        // The size to aim for once a request has been rejected. It only
-        // goes down. Sizes are in bytes while providers count tokens, so
-        // this only saves requests that would likely be rejected; the
-        // provider still decides what fits.
         let mut target_size: Option<usize> = None;
-        // Replaced by the first rejection. Only a rejection can use up the
-        // requests: without one, the first request holds everything.
         let mut last_overflow =
             CompactionError::summarization_failed("summary request limit reached", true, None);
 
@@ -345,8 +329,6 @@ where
                     carried = Some(summary);
                 }
                 Err(err) if err.is_context_overflow() => {
-                    // A request above the target held a single message
-                    // and says nothing new about the limit.
                     target_size = Some(match target_size {
                         Some(target) if size > target => target,
                         _ => size / 2,
@@ -376,9 +358,6 @@ where
     where
         M::Error: ProviderError,
     {
-        // Leave `tool_choice` unset rather than `ToolChoice::None`: some providers
-        // reject `tool_choice: none` when the request also has no
-        // `tools` array, and "no tools" already implies "no tool calls".
         let mut req = ChatRequest::new(vec![Message::user(transcript)], self.max_tokens);
         req.system_prompt = Some(SystemPrompt::Plain(self.summarizer_prompt.clone()));
 
@@ -437,10 +416,6 @@ where
             start -= 1;
         }
 
-        // Collect the unpinned prefix to summarize, flattening any
-        // tool blocks into text so the summarizer model does not need
-        // a tools array (which would also re-introduce
-        // tool_use/tool_result validation rules).
         let to_summarize: Vec<PendingMessage> = messages
             .iter()
             .enumerate()
@@ -561,7 +536,6 @@ fn window_len(
         take += 1;
     }
 
-    // Leave a tool call with its result when another cut is available.
     if take > 1
         && take < pending.len()
         && pending[take - 1].has_tool_call
@@ -605,9 +579,6 @@ fn flatten_for_summary(msg: &Message) -> String {
                     UserBlock::ToolResult {
                         call_id, content, ..
                     } => {
-                        // Flatten the block list into a single line. Image
-                        // blocks are summarized as a placeholder — the
-                        // summarizer model only sees text, never base64.
                         let parts: Vec<String> = content
                             .blocks
                             .iter()
@@ -627,10 +598,6 @@ fn flatten_for_summary(msg: &Message) -> String {
                     }
                     UserBlock::Image { .. } => "[image]".to_string(),
                     UserBlock::Document { .. } => "[document]".to_string(),
-                    // UserBlock is `#[non_exhaustive]`; future variants
-                    // get a placeholder so the summarizer call still goes
-                    // through. Producers should add an explicit arm here
-                    // when richer rendering is wanted.
                     _ => "[unsupported user block]".to_string(),
                 })
                 .collect();
@@ -804,7 +771,6 @@ mod tests {
 
         let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
 
-        // 1 summary + 2 preserved tail = 3.
         assert_eq!(out.messages.len(), 3);
         let summary_text =
             first_user_text(&out.messages[0]).expect("summary must be a User text message");
@@ -813,7 +779,6 @@ mod tests {
                 && summary_text.contains("User asked about turn N"),
             "summary block content unexpected: {summary_text}"
         );
-        // Tail intact, pin mask matches.
         assert_eq!(out.pinned, vec![false, false, false]);
     }
 
@@ -836,7 +801,6 @@ mod tests {
 
         let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
 
-        // Pinned anchor + summary + 2-message tail = 4.
         assert_eq!(out.messages.len(), 4);
         assert_eq!(
             first_user_text(&out.messages[0]),
@@ -963,10 +927,6 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_strategy_skips_model_call_when_prefix_all_pinned() {
-        // No Ok turns scripted: if the strategy calls chat_stream it will
-        // return an empty stream, yielding "no text" → SummarizationFailed.
-        // The expectation is that the strategy notices nothing to summarize
-        // and skips the model entirely.
         let model = Arc::new(ScriptedModel::new(Vec::<Vec<StreamChunk>>::new()));
         let strategy = SummarizeStrategy::new(model);
 
@@ -981,7 +941,6 @@ mod tests {
         pinned[1] = true;
 
         let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
-        // 2 pinned + 2 tail = 4, no summary inserted.
         assert_eq!(out.messages.len(), 4);
         assert_eq!(first_user_text(&out.messages[0]), Some("PIN A"));
         assert_eq!(first_user_text(&out.messages[1]), Some("PIN B"));
@@ -991,10 +950,6 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_strategy_flattens_tool_blocks_in_prefix() {
-        // The summarizer model's request must NOT carry raw tool_use /
-        // tool_result blocks (no tools array → providers reject them).
-        // `summary_request_is_a_single_user_message` asserts the request
-        // itself; this proves a prefix dense with tool blocks completes.
         let model = Arc::new(ScriptedModel::new([summary_turn("flattened summary")]));
         let strategy = SummarizeStrategy::new(model);
 
@@ -1008,13 +963,32 @@ mod tests {
         let pinned = unpinned(messages.len());
 
         let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
-        // 1 summary + 2 tail = 3.
         assert_eq!(out.messages.len(), 3);
         assert!(
             first_user_text(&out.messages[0])
                 .unwrap()
                 .contains("flattened summary")
         );
+    }
+
+    #[tokio::test]
+    async fn summarize_strategy_keeps_a_result_with_its_call() {
+        let model = Arc::new(ScriptedModel::new([summary_turn("summary")]));
+        let strategy = SummarizeStrategy::new(model);
+
+        let messages = vec![
+            Message::user("turn 1 q"),
+            Message::assistant_text("turn 1 a"),
+            Message::user("turn 2 q"),
+            tool_call("c1"),
+            tool_result("c1"),
+            Message::assistant_text("turn 2 a"),
+        ];
+        let pinned = unpinned(messages.len());
+
+        let out = strategy.compact(&messages, &pinned, 2).await.unwrap();
+
+        assert_eq!(out.messages[1..], messages[2..]);
     }
 
     #[test]
@@ -1178,10 +1152,40 @@ mod tests {
             ),
         );
         assert!(request.tools.is_none());
+        assert!(
+            request.tool_choice.is_none(),
+            "some providers reject a tool_choice on a request without tools"
+        );
         assert!(matches!(
             &request.system_prompt,
             Some(SystemPrompt::Plain(prompt)) if prompt == "custom prompt"
         ));
+    }
+
+    #[test]
+    fn flatten_for_summary_replaces_images_with_a_placeholder() {
+        let image = || ailoop_core::Source::Base64 {
+            media_type: "image/png".into(),
+            data: "aGVsbG8=".into(),
+        };
+        let message = Message::User {
+            blocks: vec![
+                UserBlock::tool_result(
+                    "c1",
+                    ToolResultContent::from_blocks(vec![
+                        ailoop_core::ToolResultBlock::Text {
+                            text: "shot".into(),
+                        },
+                        ailoop_core::ToolResultBlock::image(image()),
+                    ]),
+                ),
+                UserBlock::image(image()),
+            ],
+        };
+        assert_eq!(
+            flatten_for_summary(&message),
+            "User: [tool_result:c1] shot [image]\n[image]"
+        );
     }
 
     /// A user message whose rendered text is `size` characters long.
@@ -1381,6 +1385,32 @@ mod tests {
         assert_eq!(summary_of(&out, 0), "summary 1\n\nsummary 3");
     }
 
+    /// A rejected request larger than the target held a single message,
+    /// so it says nothing new about the limit.
+    #[tokio::test]
+    async fn single_message_above_the_target_does_not_lower_it() {
+        let model = Arc::new(RecordingSummarizer::with_limit(105));
+        let strategy = SummarizeStrategy::new(model.clone());
+
+        let prefix = vec![
+            sized_user('a', 150),
+            sized_user('b', 30),
+            sized_user('c', 30),
+        ];
+        compact_prefix(&strategy, prefix).await.unwrap();
+
+        let transcripts = model.transcripts();
+        assert_eq!(transcripts.len(), 4, "rejected, a, half of a, b with c");
+        assert_eq!(
+            transcripts[3],
+            format!(
+                "Summary of earlier messages: summary 2\n\nUser: {}\n\nUser: {}",
+                "b".repeat(24),
+                "c".repeat(24),
+            ),
+        );
+    }
+
     #[tokio::test]
     async fn oversized_message_is_halved_only_in_the_summarizer_copy() {
         let model = Arc::new(RecordingSummarizer::with_limit(100));
@@ -1404,8 +1434,6 @@ mod tests {
         let accepted = model.accepted();
         let trimmed: Vec<&String> = accepted.iter().filter(|t| t.contains("aaaa")).collect();
         assert_eq!(trimmed.len(), 1, "accepted once, trimmed: {accepted:?}");
-        // 400 -> 200 -> 100 -> 50 bytes, label included: at 100 the text
-        // plus the mark is still over the limit.
         let expected = format!("User: {}{TRUNCATION_MARK}", "a".repeat(44));
         assert!(trimmed[0].starts_with(&expected), "{}", trimmed[0]);
     }
@@ -1774,8 +1802,6 @@ mod tests {
         assert_eq!(boxed.provider_kind(), typed.provider_kind());
         assert_eq!(boxed.to_string(), typed.to_string());
 
-        // The boxed error sits between the compaction error and the
-        // adapter's error.
         let typed_source = std::error::Error::source(&typed)
             .and_then(|e| e.downcast_ref::<ScriptedError>())
             .expect("typed source");

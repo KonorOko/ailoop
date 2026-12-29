@@ -228,7 +228,6 @@ async fn tool_activated_at_runtime_runs() {
 async fn capability_filtered_tool_never_runs() {
     let executed = Arc::new(Mutex::new(0));
     let model = ScriptedModel::new([
-        // Called by name, then activated, then called again.
         tool_turn("toolu_1", "delete_file", json!({})),
         tool_turn("toolu_2", "enable_tool", json!({"name": "delete_file"})),
         tool_turn("toolu_3", "delete_file", json!({})),

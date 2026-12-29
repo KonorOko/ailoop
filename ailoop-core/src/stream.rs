@@ -163,7 +163,6 @@ pub enum StreamChunk {
         model: Option<String>,
     },
 
-    // Extend
     /// Engine has accepted the run; emitted exactly once per run
     /// before the first provider call.
     #[non_exhaustive]

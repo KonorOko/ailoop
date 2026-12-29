@@ -389,8 +389,6 @@ impl HistoryBuilder {
             max_tokens,
             reserved_tokens: 0,
             preserve_n_last: 4,
-            // Fallback default — see the doc on `History::tokenizer`.
-            // Production code should override via `Self::tokenizer`.
             tokenizer: Box::new(CharTokenizer),
             strategy: Box::new(TruncateStrategy),
         }
@@ -521,8 +519,6 @@ mod tests {
 
     #[tokio::test]
     async fn compact_if_needed_returns_report_when_over_budget() {
-        // CharTokenizer fallback is len()/4. Use a tiny budget so a
-        // couple of small messages already trip the limit.
         let mut mgr = History::builder(10).preserve_n_last(2).build();
         mgr.add_message(Message::user("first turn"));
         mgr.add_message(Message::assistant_text("first reply"));
@@ -560,7 +556,6 @@ mod tests {
             .expect("expected compaction to run");
         assert!(report.after < report.before);
 
-        // The pinned anchor must still be the first message and still pinned.
         let first = mgr.messages().first().expect("history should be non-empty");
         match first {
             Message::User { blocks } => match &blocks[0] {
@@ -582,13 +577,10 @@ mod tests {
         mgr.add_message(tool_call_msg("c1"));
         mgr.add_message(tool_result_msg("c1"));
         mgr.add_message(Message::assistant_text("result"));
-        // Pin the tool_call (idx 1). The helper should also pin the
-        // tool_result (idx 2) so the pair survives compaction together.
         mgr.pin_with_tool_result(1);
         assert!(mgr.is_pinned(1));
         assert!(mgr.is_pinned(2), "partner tool_result must be pinned too");
 
-        // Add filler so we overflow the budget.
         for i in 0..6 {
             mgr.add_message(Message::user(format!("filler {i}")));
             mgr.add_message(Message::assistant_text(format!("ack {i}")));
@@ -599,7 +591,6 @@ mod tests {
             .expect("compaction should succeed")
             .expect("expected compaction to run");
 
-        // The pinned pair should still be present in the same relative order.
         let mut saw_call = false;
         let mut saw_result = false;
         for msg in mgr.messages() {
@@ -654,11 +645,6 @@ mod tests {
             }
         }
 
-        // Budget: 35 tokens. Five 1-text-block messages cost 50 tokens
-        // (5 * 10), so compaction must run. Under the `CharTokenizer`
-        // fallback the same content (under ~50 chars total) would fit
-        // comfortably under 35 — proving the budget is sourced from
-        // the supplied tokenizer.
         let mut mgr = History::builder(35)
             .tokenizer(Box::new(PerMessageTokenizer))
             .preserve_n_last(2)
@@ -675,7 +661,6 @@ mod tests {
             .expect("over-budget history must compact");
         assert_eq!(report.before, 5);
         assert!(report.after < report.before);
-        // After compaction the tail is still bound by `preserve_n_last`.
         assert_eq!(report.after, 2);
     }
 
@@ -701,12 +686,10 @@ mod tests {
 
     #[tokio::test]
     async fn reserved_tokens_lowers_the_compaction_threshold() {
-        // 50 tokens fit under 60 on their own...
         let mut unreserved = five_messages(History::builder(60));
         assert_eq!(unreserved.estimated_tokens(), 50);
         assert!(unreserved.compact_if_needed().await.unwrap().is_none());
 
-        // ...but not under 60 - 15 = 45.
         let mut reserved = five_messages(History::builder(60).reserved_tokens(15));
         assert_eq!(
             reserved.estimated_tokens(),
@@ -732,8 +715,6 @@ mod tests {
                 .expect("effective budget of zero must compact");
             assert_eq!(report.after, 2);
 
-            // Nothing left beyond the preserved tail: the strategy
-            // reports it instead of panicking.
             assert!(matches!(
                 mgr.compact_if_needed().await,
                 Err(CompactionError::NotEnoughHistory)

@@ -62,8 +62,6 @@ impl ProgressRouter {
     }
 
     fn sinks(&self) -> MutexGuard<'_, HashMap<String, ProgressSink>> {
-        // One map call per operation, so a poisoned lock is still
-        // consistent.
         self.sinks.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -217,5 +215,29 @@ mod tests {
     #[test]
     fn numeric_tokens_have_a_key_too() {
         assert_eq!(token_key(&ProgressToken(NumberOrString::Number(7))), "7");
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_sink_map_still_routes() {
+        let router = ProgressRouter::default();
+        let poisoner = router.clone();
+        std::thread::spawn(move || {
+            let _sinks = poisoner.sinks.lock();
+            panic!("poisoning the sink map on purpose");
+        })
+        .join()
+        .unwrap_err();
+        assert!(router.sinks.is_poisoned());
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let registration = router
+            .hold_delivery()
+            .await
+            .register("7".into(), ProgressSink::new("call_1", tx));
+        router.deliver(param("7", 1.0)).await;
+        drop(registration);
+
+        let (call_id, _) = rx.try_recv().expect("routed");
+        assert_eq!(call_id, "call_1");
     }
 }

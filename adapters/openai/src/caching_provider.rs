@@ -76,8 +76,6 @@ impl<P: TokenProvider> CachingTokenProvider<P> {
         fetched_at + self.ttl.saturating_sub(self.refresh_skew)
     }
 
-    // Poisoning only means another thread panicked mid-update; the
-    // cache is replaced whole, so it is still consistent.
     fn read_cache(&self) -> RwLockReadGuard<'_, Option<(String, Instant)>> {
         self.cached.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -279,5 +277,26 @@ mod tests {
             ));
         let auth = AzureAuth::Provider(arc_cached);
         assert!(matches!(auth, AzureAuth::Provider(_)));
+    }
+
+    #[tokio::test]
+    async fn poisoned_cache_lock_still_refreshes() {
+        let (inner, calls) = CountingProvider::new("tok-p");
+        let cache = Arc::new(CachingTokenProvider::new(
+            inner,
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+        let poisoner = Arc::clone(&cache);
+        std::thread::spawn(move || {
+            let _guard = poisoner.write_cache();
+            panic!("poisoning the cache lock on purpose");
+        })
+        .join()
+        .unwrap_err();
+        assert!(cache.cached.is_poisoned());
+
+        assert_eq!(cache.token().await.unwrap(), "tok-p");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

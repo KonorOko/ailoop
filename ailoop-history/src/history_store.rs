@@ -66,8 +66,6 @@ impl InMemoryHistoryStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<ConversationSnapshot>> {
-        // Poisoning only means another thread panicked mid-update; the
-        // stored snapshot is replaced whole, so it is still consistent.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -170,6 +168,27 @@ mod tests {
         store.save(&snap).await.unwrap();
         let restored = store.load().await.unwrap().expect("load after save");
         assert_eq!(restored, snap);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_keeps_working_after_a_poisoned_lock() {
+        let store = InMemoryHistoryStore::new();
+        let snap = sample_snapshot();
+        store.save(&snap).await.unwrap();
+
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = store.inner.lock().unwrap();
+                    panic!("poisons the lock");
+                })
+                .join()
+        })
+        .expect_err("the thread panics");
+        assert!(store.inner.is_poisoned());
+
+        assert_eq!(store.load().await.unwrap(), Some(snap.clone()));
+        store.save(&snap).await.unwrap();
     }
 
     #[tokio::test]

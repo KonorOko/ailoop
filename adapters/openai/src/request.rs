@@ -69,8 +69,6 @@ pub(crate) fn build_body(
     if let Some(p) = req.top_p {
         body.insert("top_p".into(), json!(p));
     }
-    // top_k is silently dropped: Chat Completions does not accept it. Models
-    // that do can be reached by setting it via `additional_params`.
     if !req.stop_sequences.is_empty() {
         body.insert("stop".into(), json!(req.stop_sequences));
     }
@@ -104,8 +102,6 @@ fn to_messages(
     messages: &[Message],
 ) -> Result<Vec<Value>, OpenAIError> {
     let mut out = Vec::new();
-    // OpenAI reads `system` as `developer` for reasoning models, and
-    // local servers only know `system`, so it is always `system`.
     if let Some(prompt) = system_prompt {
         out.push(json!({ "role": "system", "content": prompt }));
     }
@@ -167,11 +163,6 @@ fn append_user_blocks(out: &mut Vec<Value>, blocks: &[UserBlock]) -> Result<(), 
                 call_id, content, ..
             } => {
                 flush_user_parts(out, &mut parts);
-                // Chat Completions has no `is_error` flag on tool
-                // results, and no array form for tool content — only a
-                // plain text body. Collect every text block in order;
-                // refuse image blocks with a typed error so callers can
-                // see exactly what they tried to send.
                 let mut text_parts: Vec<&str> = Vec::new();
                 for tr_block in &content.blocks {
                     match tr_block {
@@ -227,8 +218,6 @@ fn append_assistant_blocks(out: &mut Vec<Value>, blocks: &[AssistantBlock]) {
                 args,
                 ..
             } => {
-                // Chat Completions requires `arguments` as a JSON-encoded
-                // string, not an object.
                 let arguments = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
                 tool_calls.push(json!({
                     "id": id,
@@ -236,8 +225,6 @@ fn append_assistant_blocks(out: &mut Vec<Value>, blocks: &[AssistantBlock]) {
                     "function": { "name": name, "arguments": arguments },
                 }));
             }
-            // Reasoning blocks have no slot in Chat Completions: the
-            // signature would be lost across turns, so they are dropped.
             AssistantBlock::Reasoning { .. } | AssistantBlock::RedactedReasoning { .. } => {}
             _ => {}
         }
@@ -262,15 +249,12 @@ fn append_assistant_blocks(out: &mut Vec<Value>, blocks: &[AssistantBlock]) {
 fn to_chat_tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::Auto => json!("auto"),
-        // Chat Completions calls this `"required"`, not `"any"`.
         ToolChoice::Any => json!("required"),
         ToolChoice::Tool { name } => json!({
             "type": "function",
             "function": { "name": name },
         }),
         ToolChoice::None => json!("none"),
-        // ToolChoice is `#[non_exhaustive]`; future variants fall back
-        // to the provider default.
         _ => json!("auto"),
     }
 }
@@ -285,7 +269,6 @@ fn reasoning_effort_str(effort: ReasoningEffort) -> Option<&'static str> {
         ReasoningEffort::Minimal => Some("minimal"),
         ReasoningEffort::Low => Some("low"),
         ReasoningEffort::Medium => Some("medium"),
-        // Chat Completions tops out at "high".
         ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => Some("high"),
         ReasoningEffort::Budget(n) => Some(if n < 2048 {
             "low"
@@ -417,7 +400,6 @@ mod tests {
         assert_eq!(tc["id"], json!("call_1"));
         assert_eq!(tc["type"], json!("function"));
         assert_eq!(tc["function"]["name"], json!("get_weather"));
-        // arguments is a STRING containing JSON, not an object.
         let args_str = tc["function"]["arguments"].as_str().unwrap();
         let round_trip: Value = serde_json::from_str(args_str).unwrap();
         assert_eq!(round_trip, json!({ "location": "SF", "units": "C" }));
@@ -454,8 +436,8 @@ mod tests {
         let msg = &body["messages"][0];
         assert_eq!(msg["role"], json!("tool"));
         assert_eq!(msg["tool_call_id"], json!("call_1"));
-        // Chat Completions has no is_error flag; the error text is the body.
         assert_eq!(msg["content"], json!("API down"));
+        assert!(msg.get("is_error").is_none());
     }
 
     #[test]
@@ -501,7 +483,6 @@ mod tests {
             tool["function"]["parameters"],
             json!({ "type": "object", "properties": {} })
         );
-        // tags must NOT leak to the wire.
         assert!(tool.get("tags").is_none());
         assert!(tool["function"].get("tags").is_none());
     }
@@ -523,7 +504,6 @@ mod tests {
             "logit_bias": { "100": -100 }
         }));
         let body = build_body("dep", &req, &OPTS).unwrap();
-        // additional_params overrides the canonical temperature.
         assert_eq!(body["temperature"], json!(0.9));
         assert_eq!(body["logit_bias"], json!({ "100": -100 }));
     }
@@ -636,7 +616,6 @@ mod tests {
         let body = build_body("dep", &req, &OPTS).unwrap();
         let msg = &body["messages"][0];
         assert_eq!(msg["role"], json!("assistant"));
-        // Reasoning is dropped; only text survives.
         assert_eq!(msg["content"], json!("answer"));
         assert!(msg.get("tool_calls").is_none());
         assert!(msg.get("thinking").is_none());
@@ -680,7 +659,6 @@ mod tests {
         }];
         let body = build_body("dep", &req, &OPTS).unwrap();
         let msg = &body["messages"][0];
-        // Single non-text part -> array form, not string.
         let parts = msg["content"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["type"], json!("image_url"));
@@ -696,7 +674,6 @@ mod tests {
         req.messages = vec![Message::user("hi")];
         let body = build_body("dep", &req, &OPTS).unwrap();
         let msg = &body["messages"][0];
-        // No multimodal parts -> preserve the pre-1.0 string shape.
         assert_eq!(msg["content"], json!("hi"));
     }
 
@@ -823,5 +800,15 @@ mod tests {
         )]);
         let features = request_features(&req);
         assert!(features.images && features.tools);
+    }
+
+    #[test]
+    fn system_prompt_keeps_the_system_role_for_reasoning_models() {
+        let mut req = base_req();
+        req.system_prompt = Some("be helpful".into());
+        for model in ["o3", "gpt-5"] {
+            let body = build_body(model, &req, &OPTS).unwrap();
+            assert_eq!(body["messages"][0]["role"], json!("system"), "{model}");
+        }
     }
 }

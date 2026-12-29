@@ -83,7 +83,6 @@ pub struct OpenAIClient {
 
 impl std::fmt::Debug for OpenAIClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The key never reaches logs.
         f.debug_struct("OpenAIClient")
             .field("base_url", &self.base_url)
             .field("auth", &self.auth.label())
@@ -458,7 +457,6 @@ pub(crate) fn is_local_url(url: &str) -> bool {
     let Some(host) = host_of(url) else {
         return false;
     };
-    // `host_str` keeps the brackets around an IPv6 literal.
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return is_local_ip(ip);
@@ -470,7 +468,6 @@ fn is_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => {
-            // Unique local (fc00::/7) and link-local (fe80::/10).
             let first = v6.segments()[0];
             v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
@@ -510,6 +507,10 @@ mod tests {
             "http://192.168.1.20:1234/v1",
             "http://10.0.0.5/v1",
             "http://mac-mini.local:11434/v1",
+            "http://[fc00::1]/v1",
+            "http://[fdff::1]/v1",
+            "http://[fe80::1]/v1",
+            "http://[febf::1]/v1",
         ] {
             assert!(is_local_url(url), "{url}");
         }
@@ -517,6 +518,10 @@ mod tests {
             "https://api.openai.com/v1",
             "https://openrouter.ai/api/v1",
             "http://8.8.8.8/v1",
+            "http://[fbff::1]/v1",
+            "http://[fe00::1]/v1",
+            "http://[fec0::1]/v1",
+            "http://[2001:4860:4860::8888]/v1",
         ] {
             assert!(!is_local_url(url), "{url}");
         }
@@ -544,8 +549,10 @@ mod tests {
             OpenAIClient::lm_studio().api_key("  ").auth,
             Auth::None
         ));
-        let client = OpenAIClient::openai("sk-secret");
-        assert!(!format!("{client:?}").contains("sk-secret"));
+        let client = OpenAIClient::openai("sk-secret").header("api-key", "header-secret");
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("sk-secret"), "{debug}");
+        assert!(!debug.contains("header-secret"), "{debug}");
         assert!(matches!(
             OpenAIClient::openai("sk")
                 .maybe_api_key(None::<String>)
@@ -595,6 +602,7 @@ mod tests {
         );
         assert!(!format!("{client:?}").contains("azure-secret"));
         assert!(!format!("{:?}", AzureAuth::Token("tok-secret".into())).contains("tok-secret"));
+        assert!(!format!("{:?}", AzureAuth::ApiKey("key-secret".into())).contains("key-secret"));
     }
 
     struct StaticProvider(&'static str);

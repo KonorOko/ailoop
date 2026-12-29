@@ -337,8 +337,6 @@ struct UsageSinkInner {
 
 impl UsageSinkInner {
     fn lock(&self) -> MutexGuard<'_, Usage> {
-        // Poisoning only means another thread panicked mid-update; the
-        // total itself is still consistent.
         self.total.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -405,8 +403,6 @@ struct ToolActivationInner {
 
 impl ToolActivationInner {
     fn lock(&self) -> MutexGuard<'_, IndexSet<String>> {
-        // Poisoning only means another thread panicked mid-update; the
-        // set itself is still consistent.
         self.active.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -649,8 +645,6 @@ mod tests {
 
     #[test]
     fn cloning_the_token_is_cheap_and_shares_state() {
-        // `CancellationToken` is `Arc` internally — clones must observe
-        // the same cancellation event without going through the context.
         let token = CancellationToken::new();
         let ctx = ToolContext::new(
             RunId::new(),

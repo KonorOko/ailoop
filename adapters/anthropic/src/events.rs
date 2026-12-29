@@ -195,8 +195,6 @@ mod tests {
 
     #[test]
     fn unknown_block_type_does_not_panic() {
-        // server_tool_use is a real block type we don't model. Should fall
-        // through to Unknown rather than fail deserialization.
         let json = r#"{"type":"server_tool_use","id":"x","name":"y","input":{}}"#;
         let block: AnthropicBlock = serde_json::from_str(json).unwrap();
         assert!(matches!(block, AnthropicBlock::Unknown));

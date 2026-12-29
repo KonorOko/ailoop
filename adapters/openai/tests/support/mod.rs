@@ -13,6 +13,8 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+const PAUSE_SO_EVENTS_ARRIVE_SEPARATELY: Duration = Duration::from_millis(2);
+
 #[derive(Debug, Clone)]
 pub struct Recorded {
     pub method: String,
@@ -252,11 +254,9 @@ async fn write_reply(socket: &mut TcpStream, reply: Reply) -> std::io::Result<()
                 let chunk = format!("{:x}\r\n{event}\r\n", event.len());
                 socket.write_all(chunk.as_bytes()).await?;
                 socket.flush().await?;
-                // Separate writes so the client sees real streaming.
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::sleep(PAUSE_SO_EVENTS_ARRIVE_SEPARATELY).await;
             }
             if cut {
-                // Drop without the terminating chunk.
                 return Ok(());
             }
             socket.write_all(b"0\r\n\r\n").await?;

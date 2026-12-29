@@ -62,7 +62,6 @@ impl AzureAuth {
 
 impl std::fmt::Debug for AzureAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Secrets never reach logs.
         f.write_str(match self {
             AzureAuth::ApiKey(_) => "ApiKey(<redacted>)",
             AzureAuth::Token(_) => "Token(<redacted>)",

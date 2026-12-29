@@ -277,10 +277,7 @@ mod tests {
             .section(PromptSection::new("preamble line"))
             .build();
 
-        // Rendered: "## Tone\n\nBe concise.\n\npreamble line\n\n"
-        // Words: ##, Tone, Be, concise., preamble, line = 6
         assert_eq!(prompt.token_count(&WordTokenizer), 6);
-        // PromptSection::token_count must NOT include the header.
         let sec = PromptSection::named("Header", "body of section");
         assert_eq!(sec.token_count(&WordTokenizer), 3);
     }

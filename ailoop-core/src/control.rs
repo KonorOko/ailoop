@@ -406,9 +406,6 @@ impl RunControl {
     /// a user message. Nothing caps how many calls run in the
     /// background: that is the caller's to limit.
     pub fn background_tool(&self, call_id: &str) -> bool {
-        // Holding `calls` throughout makes this exclusive with
-        // `cancel_tool`: a call it already cancelled is not moved, and
-        // a moved call leaves `calls` before `cancel_tool` can find it.
         let mut calls = self.calls();
         if calls
             .get(call_id)
@@ -428,9 +425,6 @@ impl RunControl {
                     else {
                         unreachable!("matched as waiting above");
                     };
-                    // The engine may have stopped waiting already (its
-                    // future dropped); its `release_background` then
-                    // finds the call moved and leaves it running.
                     moved.send(()).ok();
                     true
                 }
@@ -511,8 +505,6 @@ impl RunControl {
         let mut background = self.background();
         match background.calls.get(&key).map(|call| &call.state) {
             Some(BackgroundState::Waiting(_)) => {
-                // Kept until the engine releases it, so a release
-                // finding no entry can only mean the call was moved.
                 if let Some(call) = background.calls.get_mut(&key) {
                     call.state = BackgroundState::Done;
                 }
@@ -539,10 +531,8 @@ impl RunControl {
         let mut background = self.background();
         match background.calls.get(&key).map(|call| &call.state) {
             Some(BackgroundState::Moved) => true,
-            // Moved, and already finished.
             None => true,
             Some(BackgroundState::Done) => {
-                // Like any finished call, its token is left alone.
                 background.calls.remove(&key);
                 false
             }
@@ -628,19 +618,16 @@ impl RunControl {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inbox> {
-        // A panic while holding the lock cannot leave the inbox half
-        // updated (every operation changes each field in one call or
-        // slot write), so a poisoned lock is safe to keep using.
+        // Ignoring poison is sound only while no operation on these three locks
+        // can panic with its data half updated.
         self.inbox.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn calls(&self) -> MutexGuard<'_, HashMap<String, CancellationToken>> {
-        // Same reasoning as `lock`: one map call per operation.
         self.calls.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn background(&self) -> MutexGuard<'_, BackgroundCalls> {
-        // Same reasoning as `lock`.
         self.background.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -769,8 +756,7 @@ mod tests {
                 let (control, barrier) = (control.clone(), barrier.clone());
                 thread::spawn(move || {
                     barrier.wait();
-                    // Aim the drain at the moment the edit touches the
-                    // queue; bounded, since `replace` keeps its length.
+                    // Spins so the drain races the edit; bounded, as `replace` keeps the length.
                     let mut spins = 0;
                     while control.len() == 4 && spins < 10_000 {
                         spins += 1;
@@ -811,7 +797,6 @@ mod tests {
     #[test]
     fn a_call_is_either_moved_or_finished_first() {
         let control = RunControl::new();
-        // Moved first: the task delivers, the engine sees it moved.
         let token = CancellationToken::new();
         let (key, mut on_moved) = control.register_background("a".into(), token.clone());
         assert!(!control.cancel_background_tool("a"), "not moved yet");
@@ -826,7 +811,6 @@ mod tests {
         assert!(!control.cancel_background_tool("a"), "finished");
         assert!(control.release_background(key), "moved and finished");
 
-        // Finished first: the engine takes the result, a move is refused.
         let token = CancellationToken::new();
         let (key, _on_moved) = control.register_background("b".into(), token.clone());
         assert_eq!(control.finish_background(key), BackgroundEnd::Engine);
@@ -837,7 +821,6 @@ mod tests {
             "a finished call's token is left alone"
         );
 
-        // Let go of while running: its token fires, its task finds no taker.
         let token = CancellationToken::new();
         let (key, _on_moved) = control.register_background("c".into(), token.clone());
         assert!(!control.release_background(key));
@@ -849,12 +832,10 @@ mod tests {
     #[test]
     fn calls_sharing_an_id_are_tracked_apart() {
         let control = RunControl::new();
-        // An earlier run's call, moved and still running.
         let old_token = CancellationToken::new();
         let (old, _on_moved) = control.register_background("t1".into(), old_token.clone());
         assert!(control.background_tool("t1"));
         assert!(control.release_background(old));
-        // A later run reuses the id.
         let new_token = CancellationToken::new();
         let (new, _on_moved) = control.register_background("t1".into(), new_token.clone());
         assert_ne!(old, new);
@@ -866,7 +847,6 @@ mod tests {
         assert_eq!(control.finish_background(new), BackgroundEnd::Engine);
         assert!(!control.release_background(new));
 
-        // Both moved: `cancel_background_tool` stops the newest.
         let (first, _on_moved) = control.register_background("t2".into(), old_token.clone());
         assert!(control.background_tool("t2"));
         let (_, _on_moved) = control.register_background("t2".into(), new_token.clone());
@@ -895,6 +875,50 @@ mod tests {
     }
 
     #[test]
+    fn a_call_cancelled_and_moved_at_once_takes_only_one_of_the_two() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const ROUNDS: usize = 2_000;
+        let runs: Arc<Vec<_>> = Arc::new(
+            (0..ROUNDS)
+                .map(|_| {
+                    let control = RunControl::new();
+                    control.register_call("a".into(), CancellationToken::new());
+                    control.register_background("a".into(), CancellationToken::new());
+                    control
+                })
+                .collect(),
+        );
+        let barrier = Arc::new(Barrier::new(2));
+        let canceller = {
+            let (runs, barrier) = (runs.clone(), barrier.clone());
+            thread::spawn(move || {
+                runs.iter()
+                    .map(|control| {
+                        barrier.wait();
+                        control.cancel_tool("a")
+                    })
+                    .collect::<Vec<bool>>()
+            })
+        };
+        let moved: Vec<bool> = runs
+            .iter()
+            .map(|control| {
+                barrier.wait();
+                control.background_tool("a")
+            })
+            .collect();
+        let cancelled = canceller.join().unwrap();
+        for (round, (moved, cancelled)) in moved.iter().zip(&cancelled).enumerate() {
+            assert_ne!(
+                moved, cancelled,
+                "round {round}: exactly one of the two takes the call"
+            );
+        }
+    }
+
+    #[test]
     fn background_results_go_to_the_open_run_only() {
         let control = RunControl::new();
         let run = control.open_run();
@@ -915,7 +939,6 @@ mod tests {
         control.push(Inbound::text("m", "m"));
         assert_eq!(control.len(), 1, "results are not queued messages");
         assert_eq!(ids(&control.take_pending()), ["m"]);
-        // Draining keeps the run open.
         let drained = control.drain(run);
         assert_eq!(drained.results.len(), 1);
         assert!(
@@ -923,7 +946,6 @@ mod tests {
                 .offer_background_result(run, Inbound::text("b", "b"), background_result("b"))
                 .is_none()
         );
-        // Closing hands back what was not drained.
         let left = control.close_run(run);
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].call_id, "b");
@@ -933,7 +955,6 @@ mod tests {
                 .is_some()
         );
         assert!(control.close_run(run).is_empty());
-        // So does a drain that finds nothing: only `close_run` stops it.
         let run = control.open_run();
         assert!(control.drain(run).results.is_empty());
         assert!(
@@ -951,12 +972,8 @@ mod tests {
         use std::sync::Barrier;
         use std::thread;
 
-        // Each round, the offerer offers results back to back while the
-        // run drains and then closes, so offers keep landing around the
-        // close: one landing between handing back the results and
-        // refusing more (were they two steps) would be left behind. The
-        // window is narrow, so there are many rounds, made cheap by two
-        // long-lived threads meeting at a barrier.
+        // A close made of two steps would leave a narrow window: hence the many
+        // rounds, each made cheap by two long-lived threads.
         const ROUNDS: usize = 50_000;
         let runs: Arc<Vec<(RunControl, u64)>> = Arc::new(
             (0..ROUNDS)
@@ -995,7 +1012,6 @@ mod tests {
             .enumerate()
             .map(|(round, (control, run))| {
                 barrier.wait();
-                // Close only once the offerer is under way.
                 let mut taken = 0;
                 while taken == 0 {
                     taken += control.drain(*run).results.len();
@@ -1014,5 +1030,45 @@ mod tests {
             );
             assert!(control.lock().results.is_empty(), "round {round}");
         }
+    }
+
+    #[test]
+    fn a_call_the_engine_stopped_waiting_for_is_still_moved() {
+        let control = RunControl::new();
+        let token = CancellationToken::new();
+        let (key, on_moved) = control.register_background("a".into(), token.clone());
+        drop(on_moved);
+        assert!(control.background_tool("a"));
+        assert!(control.release_background(key), "the call is left running");
+        assert!(!token.is_cancelled());
+    }
+
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = mutex.lock().unwrap();
+                    panic!("poisons the lock");
+                })
+                .join()
+        })
+        .expect_err("the thread panics");
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn a_handle_keeps_working_after_its_locks_are_poisoned() {
+        let control = RunControl::new();
+        control.push(Inbound::text("a", "1"));
+        control.register_call("c".into(), CancellationToken::new());
+        let _on_moved = control.register_background("c".into(), CancellationToken::new());
+        poison(&control.inbox);
+        poison(&control.calls);
+        poison(&control.background);
+
+        control.push(Inbound::text("b", "2"));
+        assert_eq!(ids(&control.take_pending()), ["a", "b"]);
+        assert!(control.background_tool("c"));
+        assert!(control.cancel_background_tool("c"));
     }
 }

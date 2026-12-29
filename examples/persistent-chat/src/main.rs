@@ -23,9 +23,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let model = RetryingModel::new(AnthropicClient::from_env()?.model("claude-sonnet-4-6"));
 
-    // First run: no snapshot on disk, start a fresh conversation.
-    // Subsequent runs: rebuild from the snapshot so the model sees
-    // every prior turn.
     let mut chat: Conversation<_> = match prior {
         Some(snapshot) => ConversationBuilder::from_snapshot(model, snapshot).build()?,
         None => Conversation::builder(model).build()?,
@@ -34,7 +31,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = chat.run(prompt).await?;
     println!("{}", outcome.final_text.unwrap_or_default());
 
-    // Persist the post-turn state. Next invocation will pick this up.
     store.save(&chat.snapshot()).await?;
 
     Ok(())

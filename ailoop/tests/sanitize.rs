@@ -296,7 +296,6 @@ async fn on_assistant_text_is_off_by_default() {
     }];
 
     let recorder = Arc::new(RequestRecorder::default());
-    // Register the rewriter but DO NOT call `enable_assistant_text`.
     let sanitize =
         Sanitize::new().on_assistant_text(|s| Cow::Owned(s.replace("alice", "<REDACTED>")));
 
@@ -428,8 +427,6 @@ async fn reasoning_blocks_are_not_sanitized() {
     }];
 
     let recorder = Arc::new(RequestRecorder::default());
-    // Both text rewriters active and assistant text enabled — none of
-    // these should touch a `Reasoning` block.
     let sanitize = Sanitize::new()
         .on_user_text(|s| Cow::Owned(s.replace("alice", "<REDACTED>")))
         .on_assistant_text(|s| Cow::Owned(s.replace("alice", "<REDACTED>")))
@@ -458,7 +455,10 @@ async fn reasoning_blocks_are_not_sanitized() {
             _ => None,
         })
         .expect("second turn should carry the reasoning block");
-    assert_eq!(reasoning_text, "alice thinking");
+    assert_eq!(
+        reasoning_text, "alice thinking",
+        "no text rewriter may touch a `Reasoning` block"
+    );
 }
 
 /// `on_tool_args` callbacks can scope themselves to specific tool names
