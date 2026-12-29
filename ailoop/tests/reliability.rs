@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ailoop::{
@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 /// Mock `CompletionModel` whose `chat_stream` never resolves. Used to
 /// trigger the abort signal deterministically — the engine sits in
@@ -409,11 +410,11 @@ async fn timeout_aborts_run_inside_slow_middleware_hook() {
 /// the caller triggers via `RunConfig.cancellation`. The engine's
 /// `race_abort` drops the tool's own future when the token fires, but
 /// the spawned watcher lives independently and survives long enough
-/// to flip the observed flag.
+/// to report that it saw it.
 #[tokio::test]
 async fn tool_context_cancellation_mirrors_run_config() {
     struct ObserverTool {
-        observed: Arc<AtomicBool>,
+        observed: Arc<Notify>,
     }
 
     #[async_trait]
@@ -431,10 +432,10 @@ async fn tool_context_cancellation_mirrors_run_config() {
         }
         async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
             let token = ctx.cancellation().clone();
-            let flag = self.observed.clone();
+            let observed = self.observed.clone();
             tokio::spawn(async move {
                 token.cancelled().await;
-                flag.store(true, Ordering::SeqCst);
+                observed.notify_one();
             });
             std::future::pending::<()>().await;
             unreachable!("cancellation should drop this future before it returns")
@@ -460,7 +461,7 @@ async fn tool_context_cancellation_mirrors_run_config() {
     ];
     let model = ScriptedModel::new([turn]);
 
-    let observed = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Notify::new());
     let mut registry = ToolRegistry::new();
     registry
         .register(Arc::new(ObserverTool {
@@ -483,12 +484,9 @@ async fn tool_context_cancellation_mirrors_run_config() {
         .expect("run_chat should start");
     let _: Vec<_> = stream.collect().await;
 
-    // The spawned watcher outlives the tool future and needs a moment to run.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        observed.load(Ordering::SeqCst),
-        "tool's side task must observe cancellation through ctx.cancellation()"
-    );
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .expect("tool's side task must observe cancellation through ctx.cancellation()");
 }
 
 /// Pre-existing `HookAction::Terminate` path was already covered by the

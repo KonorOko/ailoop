@@ -16,7 +16,7 @@ use ailoop::{
     TimeoutTool, ToolCallInfo, ToolDecision, ToolDefinition, ToolProgress, ToolResultBlock,
     ToolResultContent, Usage, UserBlock, advanced::run_chat,
 };
-use ailoop_core::testing::ScriptedModel;
+use ailoop_core::testing::{ScriptedError, ScriptedModel, ScriptedTurn};
 use ailoop_tools::{ToolContext, ToolDyn, ToolRegistry};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -1054,6 +1054,50 @@ async fn dropped_run_reports_a_taken_result_as_not_delivered() {
         ["m"],
         "queued messages go back, the background result does not"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_run_reports_a_taken_result_as_delivered() {
+    let control = RunControl::new();
+    let job = Arc::new(Job::new("job", 2));
+    let mut wait = Job::new("wait", 10);
+    wait.background = false;
+    let registry = tools([job.clone(), Arc::new(wait)]);
+    let turn =
+        |chunks: Vec<StreamChunk>| -> ScriptedTurn { Ok(chunks.into_iter().map(Ok).collect()) };
+    let model = ScriptedModel::with_turns([
+        turn(tool_calls_turn(&[("t1", "job")])),
+        turn(tool_calls_turn(&[("t2", "wait")])),
+        Err(ScriptedError("permanent".into())),
+    ]);
+    let (background, mut results) = callback();
+    let mover = move_when_started(&control, &job, "t1", Duration::ZERO);
+
+    let chunks: Vec<_> = run_chat(
+        &model,
+        vec![Message::user("hi")],
+        &registry,
+        config(&control, background),
+    )
+    .await
+    .expect("run starts")
+    .collect()
+    .await;
+    mover.await.expect("the call was moved");
+
+    let Some(Err(error)) = chunks.last() else {
+        panic!("the run must fail, got {:?}", chunks.last());
+    };
+    assert!(
+        user_texts(error.partial_messages())
+            .iter()
+            .any(|text| text.contains("job done")),
+        "the run took the result before it failed"
+    );
+    let result = results.try_recv().expect("reported when the run failed");
+    assert_eq!(result.content.as_text(), Some("job done"));
+    assert!(result.delivered);
+    assert!(results.try_recv().is_err());
 }
 
 /// A run whose stream is dropped while a call it moved still runs

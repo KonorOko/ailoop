@@ -415,6 +415,30 @@ async fn an_abort_mid_stream_keeps_the_text_and_drops_the_unfinished_call() {
 }
 
 #[tokio::test]
+async fn text_before_a_tool_call_keeps_its_place() {
+    let mut turn = vec![StreamChunk::TextDelta {
+        delta: "first".into(),
+    }];
+    turn.extend(tool_turn(&[("t1", "work")]));
+    let model = ScriptedModel::new([turn, text_turn("end")]);
+    let tools = registry(&[Work::new("work")]);
+
+    let chunks = run(
+        &model,
+        vec![Message::user("hi")],
+        &tools,
+        RunConfig::default(),
+    )
+    .await;
+
+    let blocks = vec![
+        AssistantBlock::text("first"),
+        AssistantBlock::tool_call("t1", "work", json!({})),
+    ];
+    assert_eq!(run_finished(&chunks).1[0], Message::Assistant { blocks });
+}
+
+#[tokio::test]
 async fn assistant_blocks_replay_in_the_order_they_streamed() {
     let model = ScriptedModel::new([vec![
         StreamChunk::TextDelta {
@@ -514,6 +538,115 @@ async fn a_call_that_cannot_run_is_not_cancellable_once_the_turn_ends() {
     assert_eq!(*gate.cancelled.lock().unwrap(), [false, false]);
 }
 
+struct CancelsOnStart {
+    control: RunControl,
+    cancelled: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl ChatMiddleware for CancelsOnStart {
+    async fn on_chunk(&self, chunk: &StreamChunk) {
+        if let StreamChunk::ToolCallStarted { call_id, .. } = chunk {
+            let cancelled = self.control.cancel_tool(call_id);
+            self.cancelled.lock().unwrap().push(cancelled);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_call_is_cancellable_from_the_on_chunk_of_its_start() {
+    let control = RunControl::new();
+    let observer = Arc::new(CancelsOnStart {
+        control: control.clone(),
+        cancelled: Mutex::default(),
+    });
+    let mut config = RunConfig::default();
+    config.control = Some(control);
+    config.middlewares = vec![observer.clone()];
+    let model = ScriptedModel::new([tool_turn(&[("t1", "work")]), text_turn("end")]);
+
+    run(
+        &model,
+        vec![Message::user("hi")],
+        &registry(&[Work::new("work")]),
+        config,
+    )
+    .await;
+
+    assert_eq!(*observer.cancelled.lock().unwrap(), [true]);
+}
+
+/// Says when it was called, then never answers.
+#[derive(Default)]
+struct Hangs(tokio::sync::Notify);
+
+#[async_trait]
+impl ToolDyn for Hangs {
+    fn name(&self) -> &str {
+        "work"
+    }
+
+    fn tool_definition(&self) -> ToolDefinition {
+        ToolDefinition::new(
+            "work",
+            "test tool",
+            json!({"type":"object","properties":{}}),
+            vec![],
+        )
+    }
+
+    async fn call(&self, _: Value, _: &ToolContext) -> ToolResultContent {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn no_call_stays_cancellable_after_the_stream_is_dropped() {
+    let control = RunControl::new();
+    let mut config = RunConfig::default();
+    config.control = Some(control.clone());
+    let tool = Arc::new(Hangs::default());
+    let mut tools = ToolRegistry::new();
+    tools.register(tool.clone()).expect("unique name");
+    let model = ScriptedModel::new([tool_turn(&[("t1", "work")])]);
+    let mut stream = run_chat(&model, vec![Message::user("hi")], &tools, config)
+        .await
+        .expect("run_chat should start");
+    let drive = async { while stream.next().await.is_some() {} };
+    tokio::select! {
+        () = drive => panic!("the run ended with its tool still running"),
+        () = tool.0.notified() => {}
+    }
+
+    drop(stream);
+
+    assert!(!control.cancel_tool("t1"));
+}
+
+#[tokio::test]
+async fn no_call_stays_cancellable_after_the_run_fails() {
+    let control = RunControl::new();
+    let mut config = RunConfig::default();
+    config.control = Some(control.clone());
+    let started = StreamChunk::ToolCallStarted {
+        call_id: "t1".into(),
+        name: "work".into(),
+    };
+    let turn: ScriptedTurn = Ok(vec![Ok(started), Err(ScriptedError("permanent".into()))]);
+    let model = ScriptedModel::with_turns([turn]);
+    let tools = registry(&[Work::new("work")]);
+
+    let chunks: Vec<_> = run_chat(&model, vec![Message::user("hi")], &tools, config)
+        .await
+        .expect("run_chat should start")
+        .collect()
+        .await;
+
+    assert!(matches!(chunks.last(), Some(Err(_))), "the run must fail");
+    assert!(!control.cancel_tool("t1"));
+}
+
 /// What a [`Counted`] strategy does with each request to compact.
 #[derive(Clone, Copy)]
 enum Compacts {
@@ -597,6 +730,40 @@ async fn a_compaction_that_stays_over_budget_is_not_tried_again_between_iteratio
 }
 
 #[tokio::test]
+async fn a_compaction_that_progresses_but_stays_over_budget_is_not_tried_again_between_iterations()
+{
+    let turns = vec![
+        tool_turn(&[("t1", "work")]),
+        tool_turn(&[("t2", "work")]),
+        tool_turn(&[("t3", "work")]),
+        text_turn("end"),
+    ];
+    let (strategy, calls) = counted(Compacts::DropsFirst);
+    let work = Arc::new(Work {
+        name: "work",
+        reply: "r".repeat(400),
+        ..Work::default()
+    });
+    let mut chat = Conversation::builder(ScriptedModel::new(turns))
+        .history(History::builder(50).strategy(strategy))
+        .compact_between_iterations(true)
+        .tool_dyn(work)
+        .build()
+        .expect("build");
+    for i in 0..6 {
+        chat.push_message(Message::user(format!("question number {i} of six")));
+    }
+
+    chat.run("hi").await.expect("run");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "once between iterations, and not before the run"
+    );
+}
+
+#[tokio::test]
 async fn the_first_step_is_not_compacted_a_second_time() {
     let turns = vec![text_turn("end")];
 
@@ -606,8 +773,12 @@ async fn the_first_step_is_not_compacted_a_second_time() {
 }
 
 #[tokio::test]
-async fn nothing_to_drop_between_iterations_does_not_fail_the_run() {
-    let turns = vec![tool_turn(&[("t1", "work")]), text_turn("end")];
+async fn nothing_to_drop_between_iterations_neither_fails_the_run_nor_is_tried_again() {
+    let turns = vec![
+        tool_turn(&[("t1", "work")]),
+        tool_turn(&[("t2", "work")]),
+        text_turn("end"),
+    ];
 
     let (reason, calls) = run_compacting(Compacts::Refuses, "hi", turns, &"r".repeat(400)).await;
 
