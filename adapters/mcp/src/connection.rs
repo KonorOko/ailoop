@@ -3,10 +3,10 @@ use std::sync::Arc;
 use ailoop_core::{ToolDefinition, ToolTag};
 use ailoop_tools::ToolDyn;
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
-use rmcp::transport::TokioChildProcess;
 use tokio::process::Command;
 
 use crate::errors::McpError;
+use crate::launch;
 use crate::naming;
 use crate::progress::ProgressRouter;
 use crate::tool::McpTool;
@@ -47,11 +47,12 @@ impl McpConnection {
 
     /// Server-reported metadata returned during the `initialize`
     /// handshake (server name, version, declared capabilities).
-    /// Returns `None` if the peer never completed initialization.
+    /// Returns `None` if the peer never completed initialization or did
+    /// not identify itself.
     pub fn server_name(&self) -> Option<String> {
         self.inner
             .peer_info()
-            .map(|info| info.server_info.name.clone())
+            .and_then(|info| info.server_info.as_ref().map(|server| server.name.clone()))
     }
 
     /// Discover the server's tools and wrap each one as
@@ -174,8 +175,8 @@ impl McpConnectionBuilder {
             command.env(k, v);
         }
 
-        let transport = TokioChildProcess::new(command)
-            .map_err(|e| McpError::TransportCreation(e.to_string()))?;
+        let transport =
+            launch::spawn(command).map_err(|e| McpError::TransportCreation(e.to_string()))?;
 
         let progress = ProgressRouter::default();
         let inner = progress
@@ -237,8 +238,8 @@ mod tests {
             ]))
         }
 
-        fn get_info(&self) -> rmcp::model::ServerInfo {
-            rmcp::model::ServerInfo::new(
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            rmcp::model::ServerConfig::new(
                 rmcp::model::ServerCapabilities::builder()
                     .enable_tools()
                     .build(),

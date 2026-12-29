@@ -42,6 +42,7 @@
 
 mod connection;
 mod errors;
+mod launch;
 mod naming;
 mod progress;
 mod tool;
