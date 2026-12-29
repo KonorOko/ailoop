@@ -35,11 +35,6 @@ impl ChatMiddleware for SystemPromptMiddleware {
         let mut prompt = self.base.clone();
 
         if let Some(tools) = &req.tools {
-            // Walk groups in registration order. Each group whose tool
-            // set intersects the request's active tools contributes its
-            // section exactly once, regardless of how many of the
-            // group's tools are active — that's the whole point of the
-            // grouping API (no per-tool duplication of a shared guide).
             for group in &self.tools_sections {
                 let active = tools.iter().any(|tool| group.tools.contains(&tool.name));
                 if active {
@@ -84,8 +79,7 @@ fn compose_system_prompt(builder: String, user: Option<SystemPrompt>) -> SystemP
             blocks.extend(user);
             SystemPrompt::Blocks(blocks)
         }
-        // `SystemPrompt` is `#[non_exhaustive]`; fall back to flattening
-        // any future variant to text rather than dropping it.
+        // So a future variant does not drop the user's prompt.
         other => SystemPrompt::Plain(format!("{builder}\n\n{}", other.as_text())),
     }
 }
@@ -408,8 +402,6 @@ impl ApprovalMiddleware {
     }
 
     fn contexts(&self) -> std::sync::MutexGuard<'_, HashMap<RunId, Arc<[Message]>>> {
-        // Poisoning only means another thread panicked mid-insert; the
-        // map itself is still consistent.
         self.contexts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -430,9 +422,6 @@ where
 #[async_trait::async_trait]
 impl ChatMiddleware for ApprovalMiddleware {
     async fn on_chat_request(&self, step: &StepInfo, req: &mut ChatRequest) {
-        // One copy per step, shared by every gated call of the step.
-        // Overwrites the previous step (and a same-step retry after
-        // context-overflow recovery).
         let messages: Arc<[Message]> = Arc::from(req.messages.as_slice());
         self.contexts().insert(step.run_id.clone(), messages);
     }
@@ -495,6 +484,55 @@ mod tests {
         assert_eq!(req.name, "rm");
         assert!(req.tags.is_empty());
         assert!(req.messages.is_empty());
+    }
+
+    type SeenMessages = Arc<Mutex<Vec<Arc<[Message]>>>>;
+
+    fn capturing_gate() -> (ApprovalMiddleware, SeenMessages) {
+        let seen = SeenMessages::default();
+        let seen_by_callback = seen.clone();
+        let mw = ApprovalMiddleware::approve_all(move |req| {
+            seen_by_callback.lock().unwrap().push(req.messages);
+            async { ToolDecision::Continue }
+        });
+        (mw, seen)
+    }
+
+    #[tokio::test]
+    async fn gated_calls_of_a_step_share_the_messages_of_its_latest_request() {
+        let (mw, seen) = capturing_gate();
+        let step = StepInfo::new(RunId::new(), StepId::new());
+        for text in ["before the retry", "after the retry"] {
+            let mut req = ChatRequest::new(vec![Message::user(text)], 1024);
+            mw.on_chat_request(&step, &mut req).await;
+        }
+
+        for call_id in ["toolu_1", "toolu_2"] {
+            let call = ToolCallInfo::new(step.run_id.clone(), step.step_id.clone(), call_id, "rm");
+            mw.on_before_tool_call(&call, &Value::Null).await;
+        }
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(&*seen[0], &[Message::user("after the retry")]);
+        assert!(Arc::ptr_eq(&seen[0], &seen[1]));
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_lock_keeps_the_run_contexts() {
+        let (mw, seen) = capturing_gate();
+        let run_id = RunId::new();
+        record_step(&mw, &run_id).await;
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mw.contexts.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(mw.contexts.is_poisoned());
+
+        let call = ToolCallInfo::new(run_id, StepId::new(), "toolu_1", "rm");
+        mw.on_before_tool_call(&call, &Value::Null).await;
+        assert_eq!(&*seen.lock().unwrap()[0], &[Message::user("hi")]);
     }
 
     #[tokio::test]
