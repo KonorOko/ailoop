@@ -159,7 +159,7 @@ fn callback() -> (
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     let config = BackgroundConfig::new().on_result(move |result| {
-        let _ = tx.send(result);
+        tx.send(result).expect("results receiver alive");
     });
     (config, rx)
 }

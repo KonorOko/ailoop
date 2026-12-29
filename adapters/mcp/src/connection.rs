@@ -257,7 +257,7 @@ mod tests {
                 .serve(server_io)
                 .await
                 .expect("server handshake");
-            let _ = running.waiting().await;
+            running.waiting().await.expect("server task");
         });
         let progress = ProgressRouter::default();
         let inner = progress
