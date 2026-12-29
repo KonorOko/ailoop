@@ -105,8 +105,6 @@ impl ToolCalls {
         for slot in order {
             if let Some(state) = self.states.remove(&slot) {
                 self.closed_this_turn += 1;
-                // Invalid JSON (for example cut off by `length`) closes
-                // as ToolCallMalformed, never as `{}`.
                 out.push(StreamChunk::tool_call_from_raw_args(
                     state.id,
                     state.name,
@@ -159,7 +157,6 @@ where
                 }
             }
 
-            // Only the first choice is read: ailoop never asks for `n > 1`.
             for choice in chunk.choices.into_iter().filter(|c| c.index == 0) {
                 let delta = choice.delta;
 
@@ -185,8 +182,6 @@ where
                     let slot = calls.slot_for(tc.index, tc.id.as_deref());
                     let function = tc.function;
 
-                    // The first fragment of a call carries its name (and
-                    // usually its id); later ones only argument text.
                     let opening = if calls.states.contains_key(&slot) {
                         None
                     } else {
@@ -196,8 +191,6 @@ where
                             .filter(|n| !n.is_empty())
                     };
                     if let Some(name) = opening {
-                        // Some local servers leave the id empty; the
-                        // engine still needs one to pair the result.
                         let id = tc
                             .id
                             .filter(|id| !id.is_empty())
@@ -243,8 +236,6 @@ where
             }
         }
 
-        // Without a finish reason or `[DONE]` the body ended early: the
-        // connection closed cleanly but the answer is incomplete.
         if final_finish.is_none() && !saw_done {
             Err(OpenAIError::Interrupted {
                 message: "the stream ended before the model finished".into(),
@@ -260,7 +251,6 @@ where
         }
 
         let mut reason = map_finish_reason(final_finish.as_deref());
-        // Older Ollama reports `stop` after calling tools.
         if matches!(reason, FinishReason::EndTurn) && calls.closed_this_turn > 0 {
             reason = FinishReason::ToolUse;
         }
@@ -374,7 +364,6 @@ mod tests {
 
     #[tokio::test]
     async fn whole_tool_calls_without_index_and_stop_reason() {
-        // Older Ollama: each call whole, no `index`, finish_reason `stop`.
         let (chunks, err) = collect(vec![
             chunk(
                 r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"a","type":"function","function":{"name":"f1","arguments":"{\"x\":1}"}},{"id":"b","type":"function","function":{"name":"f2","arguments":"{}"}}]}}]}"#,
@@ -422,6 +411,34 @@ mod tests {
         .await;
         assert!(
             matches!(&chunks[0], StreamChunk::ToolCallStarted { call_id, .. } if call_id == "call_0")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_repeated_in_each_fragment_does_not_reopen_the_call() {
+        let (chunks, err) = collect(vec![
+            chunk(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"w","arguments":"{\"p\":"}}]}}]}"#,
+            ),
+            chunk(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"w","arguments":"1}"}}]}}]}"#,
+            ),
+            chunk(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#),
+        ])
+        .await;
+        assert!(err.is_none());
+        let started = chunks
+            .iter()
+            .filter(|c| matches!(c, StreamChunk::ToolCallStarted { .. }))
+            .count();
+        assert_eq!(started, 1, "{chunks:?}");
+        assert!(
+            chunks.iter().any(|c| matches!(
+                c,
+                StreamChunk::ToolCallFinished { call_id, args, .. }
+                    if call_id == "c" && *args == json!({"p": 1})
+            )),
+            "{chunks:?}"
         );
     }
 
@@ -482,5 +499,26 @@ mod tests {
         assert!(
             matches!(map_finish_reason(Some("content_filter")), FinishReason::Other(s) if s == "content_filter")
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_first_choice_is_read() {
+        let (chunks, err) = collect(vec![
+            chunk(
+                r#"{"choices":[{"index":1,"delta":{"content":"second"},"finish_reason":"length"},{"index":0,"delta":{"content":"first"}}]}"#,
+            ),
+            chunk(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#),
+        ])
+        .await;
+        assert!(err.is_none());
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert!(matches!(&chunks[0], StreamChunk::TextDelta { delta } if delta == "first"));
+        assert!(matches!(
+            &chunks[1],
+            StreamChunk::TurnFinished {
+                reason: FinishReason::EndTurn,
+                ..
+            }
+        ));
     }
 }

@@ -134,8 +134,6 @@ mod tests {
                 vec![],
             )
         }
-        // The opposite of its concurrency safety, so a wrapper that
-        // forwards one flag for the other fails the tests below.
         fn backgroundable(&self) -> bool {
             true
         }
@@ -224,7 +222,6 @@ mod tests {
         let ctx = ToolContext::detached();
         let result = wrapped.call(json!({}), &ctx).await;
         assert!(result.is_error, "timed-out tool must report as error");
-        // The error message names the tool so logs are diagnosable.
         let text = result
             .blocks
             .first()

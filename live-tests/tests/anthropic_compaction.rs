@@ -282,7 +282,6 @@ async fn cheap_cancelling_during_the_summary_aborts_and_keeps_the_history() {
     let token = CancellationToken::new();
     let canceller = token.clone();
     tokio::spawn(async move {
-        // Well before a summary can finish streaming.
         tokio::time::sleep(Duration::from_millis(300)).await;
         canceller.cancel();
     });
@@ -304,7 +303,6 @@ async fn cheap_cancelling_during_the_summary_aborts_and_keeps_the_history() {
 
     println!("finished in {:?} with {finish:?}", started.elapsed());
     assert_eq!(finish, Some(FinishReason::Aborted(AbortReason::Cancelled)),);
-    // Everything is still there, plus the kickoff message.
     assert_eq!(chat.messages().len(), before + 1);
 }
 
@@ -350,8 +348,6 @@ async fn costly_oversized_prefix_is_split_until_it_fits() {
 
     let summary = rendered(&history);
     println!("{stats:?} in {:?}\n{summary}", started.elapsed());
-    // Each end of the history lands in a different request, so the early
-    // fact only survives by being carried through every summary.
     assert!(summary.contains(CODE_NAME), "lost the early fact");
     assert!(summary.contains(LATE_CODE_NAME), "lost the late fact");
     assert!(stats.after < stats.before, "{stats:?}");

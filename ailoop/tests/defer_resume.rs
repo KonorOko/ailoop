@@ -169,12 +169,26 @@ struct Setup {
 }
 
 fn setup(turns: Vec<Vec<StreamChunk>>, defer: &[&'static str], concurrency: usize) -> Setup {
+    setup_behind(None, turns, defer, concurrency)
+}
+
+/// [`setup`] with `first` ahead of the deferring gate.
+fn setup_behind(
+    first: Option<Arc<dyn ChatMiddleware>>,
+    turns: Vec<Vec<StreamChunk>>,
+    defer: &[&'static str],
+    concurrency: usize,
+) -> Setup {
     let gate = Gate::deferring(defer);
     let read = Probe::with_safety("read", concurrency > 1);
     let delete = Probe::with_safety("delete", concurrency > 1);
-    let chat = Conversation::builder(ScriptedModel::new(turns))
+    let mut builder = Conversation::builder(ScriptedModel::new(turns))
         .tool_dyn(read.clone())
-        .tool_dyn(delete.clone())
+        .tool_dyn(delete.clone());
+    if let Some(first) = first {
+        builder = builder.middleware(first);
+    }
+    let chat = builder
         .middleware(gate.clone())
         .tool_concurrency(concurrency)
         .build()
@@ -411,6 +425,191 @@ async fn a_waiting_call_can_suspend_the_resumed_run() {
     assert_no_orphans(s.chat.messages());
 }
 
+/// Approves `id` and returns the calls whose `ToolResult` went out.
+async fn approve_listing_results(chat: &mut Conversation<ScriptedModel>, id: &str) -> Vec<String> {
+    let mut stream = chat
+        .resume_stream([(id.into(), ResumeDecision::Approve)], RunOptions::new())
+        .await
+        .expect("starts");
+    let mut results = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        if let StreamChunk::ToolResult { call_id, .. } = chunk.expect("no error") {
+            results.push(call_id);
+        }
+    }
+    results
+}
+
+/// Takes a step suspended on `t1`, with `t2` waiting and `t3` already
+/// answered behind it, through a second suspension on `t2` to the end:
+/// `t3` keeps its result, sends no other `ToolResult` and never runs.
+async fn assert_answered_call_survives_a_second_suspension(s: &mut Setup) {
+    assert_eq!(
+        states(&s.chat),
+        [
+            ("t1".into(), "deferred"),
+            ("t2".into(), "waiting"),
+            ("t3".into(), "answered")
+        ]
+    );
+    let kept = answered_text(&s.chat, "t3").expect("answered");
+
+    assert_eq!(approve_listing_results(&mut s.chat, "t1").await, ["t1"]);
+    assert_eq!(
+        states(&s.chat),
+        [
+            ("t1".into(), "answered"),
+            ("t2".into(), "deferred"),
+            ("t3".into(), "answered")
+        ]
+    );
+    assert_eq!(answered_text(&s.chat, "t3").as_ref(), Some(&kept));
+
+    assert_eq!(approve_listing_results(&mut s.chat, "t2").await, ["t2"]);
+    assert_eq!((s.delete.calls(), s.read.calls()), (2, 0));
+    assert!(s.chat.suspension().is_none());
+    assert_eq!(result_text(s.chat.messages(), "t3"), Some(kept));
+    assert_no_orphans(s.chat.messages());
+}
+
+/// Two calls to defer one after the other, then a `read` whose arguments
+/// are not JSON.
+fn turn_ending_in_a_malformed_call() -> Vec<StreamChunk> {
+    let mut turn = calls_turn(&[("t1", "delete"), ("t2", "delete")]);
+    turn.insert(
+        turn.len() - 1,
+        StreamChunk::ToolCallMalformed {
+            call_id: "t3".into(),
+            name: "read".into(),
+            raw: "{not json".into(),
+            error: "expected value".into(),
+        },
+    );
+    turn
+}
+
+/// A malformed call behind a second suspension stays answered: it does
+/// not run with empty arguments on the next resume.
+#[tokio::test]
+async fn a_malformed_call_stays_answered_through_a_second_suspension() {
+    let mut s = setup(
+        vec![turn_ending_in_a_malformed_call(), text_turn("done")],
+        &["delete"],
+        1,
+    );
+    s.chat.run("clean up").await.expect("suspends");
+
+    assert_answered_call_survives_a_second_suspension(&mut s).await;
+    assert!(
+        result_text(s.chat.messages(), "t3")
+            .unwrap()
+            .contains("{not json")
+    );
+}
+
+/// A call cancelled before the first suspension stays cancelled through
+/// the second one.
+#[tokio::test]
+async fn a_cancelled_call_stays_answered_through_a_second_suspension() {
+    let control = ailoop::RunControl::new();
+    let mut s = setup_behind(
+        Some(Arc::new(CancelAtGate {
+            control: control.clone(),
+            on: "t1",
+            target: "t3",
+        })),
+        vec![
+            calls_turn(&[("t1", "delete"), ("t2", "delete"), ("t3", "read")]),
+            text_turn("done"),
+        ],
+        &["delete"],
+        1,
+    );
+    s.chat
+        .run_with_options("clean up", RunOptions::new().control(control))
+        .await
+        .expect("suspends");
+
+    assert_answered_call_survives_a_second_suspension(&mut s).await;
+    assert_eq!(
+        result_text(s.chat.messages(), "t3").as_deref(),
+        Some("Tool not run: cancelled by the caller")
+    );
+}
+
+/// An abort that lands as the resumed run is about to suspend again
+/// commits the result an answered call already had. `t4`, cancelled
+/// while it waited, is answered last, so its result is the cue to abort.
+#[tokio::test]
+async fn abort_as_the_run_suspends_again_keeps_an_answered_calls_result() {
+    let control = ailoop::RunControl::new();
+    let token = ailoop::CancellationToken::new();
+    let mut turn = turn_ending_in_a_malformed_call();
+    let end = turn.len() - 1;
+    turn.splice(
+        end..end,
+        [
+            StreamChunk::ToolCallStarted {
+                call_id: "t4".into(),
+                name: "read".into(),
+            },
+            StreamChunk::ToolCallFinished {
+                call_id: "t4".into(),
+                name: "read".into(),
+                args: json!({}),
+            },
+        ],
+    );
+    let mut s = setup_behind(
+        Some(Arc::new(CancelAtGate {
+            control: control.clone(),
+            on: "t2",
+            target: "t4",
+        })),
+        vec![turn],
+        &["delete"],
+        1,
+    );
+    s.chat.run("clean up").await.expect("suspends");
+    let kept = answered_text(&s.chat, "t3").expect("answered");
+
+    let mut stream = s
+        .chat
+        .resume_stream(
+            [("t1".into(), ResumeDecision::Approve)],
+            RunOptions::new()
+                .control(control)
+                .cancellation(token.clone()),
+        )
+        .await
+        .expect("starts");
+    let mut results = Vec::new();
+    let mut finished = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk.expect("no error") {
+            StreamChunk::ToolResult { call_id, .. } => {
+                if call_id == "t4" {
+                    token.cancel();
+                }
+                results.push(call_id);
+            }
+            StreamChunk::RunFinished { reason, .. } => finished = Some(reason),
+            _ => {}
+        }
+    }
+    drop(stream);
+
+    assert_eq!(
+        finished,
+        Some(FinishReason::Aborted(ailoop::AbortReason::Cancelled))
+    );
+    assert_eq!(results, ["t1", "t4", "t2"]);
+    assert_eq!((s.delete.calls(), s.read.calls()), (1, 0));
+    assert_eq!(result_text(s.chat.messages(), "t3"), Some(kept));
+    assert!(s.chat.suspension().is_none());
+    assert_no_orphans(s.chat.messages());
+}
+
 /// In a batch of concurrency-safe calls, every deferral of the batch
 /// lands in one suspension and the other calls of the batch run.
 #[tokio::test]
@@ -557,7 +756,6 @@ async fn dropped_resume_keeps_the_suspension() {
         .resume_stream([("t1".into(), ResumeDecision::Approve)], RunOptions::new())
         .await
         .expect("starts");
-    // Drop it mid-run, once the resumed step has closed.
     while let Some(chunk) = stream.next().await {
         if matches!(chunk.expect("no error"), StreamChunk::StepFinished { .. }) {
             break;
@@ -568,7 +766,6 @@ async fn dropped_resume_keeps_the_suspension() {
     assert_eq!(s.delete.calls(), 1);
     assert!(s.chat.suspension().is_some());
     assert_eq!(s.chat.messages(), suspended.as_slice());
-    // The call that ran is answered in the suspension put back.
     assert_eq!(states(&s.chat), [("t1".into(), "answered")]);
     s.chat.resume([]).await.expect("resumes again");
     assert_eq!(s.delete.calls(), 1);

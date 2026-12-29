@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use ailoop::{AntiLoop, Message, ToolDefinition, ToolResultContent, advanced::run_chat};
 use ailoop_core::testing::ScriptedModel;
-use ailoop_core::{AbortReason, FinishReason, RunConfig, StreamChunk, Usage};
+use ailoop_core::{
+    AbortReason, ChatMiddleware, FinishReason, RunConfig, RunFinishedInfo, RunId, StepId,
+    StreamChunk, ToolCallInfo, ToolDecision, Usage,
+};
 use ailoop_tools::{ToolContext, ToolDyn, ToolRegistry};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -115,7 +118,6 @@ async fn tool_call_loop_does_not_fire_with_distinct_args() {
         tool_turn("toolu_a", json!({"q": "a"}), None),
         tool_turn("toolu_b", json!({"q": "b"}), None),
         tool_turn("toolu_c", json!({"q": "c"}), None),
-        // Final turn ends the run cleanly so the iteration count stays bounded.
         vec![StreamChunk::TurnFinished {
             reason: FinishReason::EndTurn,
             usage: Usage::default(),
@@ -157,8 +159,6 @@ async fn tool_call_loop_does_not_fire_below_threshold() {
 
 #[tokio::test]
 async fn text_loop_aborts_after_three_identical_turns() {
-    // Each turn carries identical assistant text plus a tool call (with
-    // distinct args / ids so the tool-call detector cannot also fire).
     let turns = vec![
         tool_turn("toolu_a", json!({"q": "a"}), Some("checking now")),
         tool_turn("toolu_b", json!({"q": "b"}), Some("checking now")),
@@ -172,7 +172,7 @@ async fn text_loop_aborts_after_three_identical_turns() {
         FinishReason::Aborted(AbortReason::ToolTerminated { reason: r, .. }) => {
             assert!(
                 r.starts_with("anti-loop: assistant text repeated identically across"),
-                "got: {r}"
+                "args differ per turn, so only the text path may fire, got: {r}"
             );
             assert!(r.contains("3 turns"), "got: {r}");
         }
@@ -184,7 +184,6 @@ async fn text_loop_aborts_after_three_identical_turns() {
 async fn state_clears_between_runs_so_second_run_re_arms() {
     let mw = Arc::new(AntiLoop::new());
 
-    // First run: 3 identical tool calls -> aborts.
     let model1 =
         ScriptedModel::new((0..3).map(|i| tool_turn(&format!("toolu_{i}"), json!({}), None)));
     let reason1 = collect_finish_reason(model1, mw.clone()).await;
@@ -193,10 +192,6 @@ async fn state_clears_between_runs_so_second_run_re_arms() {
         "first run should abort on the loop, got {reason1:?}",
     );
 
-    // Second run on a fresh model: same 3 identical calls. Per-run state
-    // must have been wiped (on_run_finished) so the new run abort re-fires
-    // at the third call rather than slipping through (or, conversely,
-    // mis-firing earlier because the previous streak leaked over).
     let model2 =
         ScriptedModel::new((0..3).map(|i| tool_turn(&format!("toolu2_{i}"), json!({}), None)));
     let reason2 = collect_finish_reason(model2, mw).await;
@@ -206,6 +201,30 @@ async fn state_clears_between_runs_so_second_run_re_arms() {
         }
         other => panic!("expected Aborted on second run, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_finished_run_leaves_no_streak_behind() {
+    let mw = AntiLoop::new().with_max_repeated_tool_calls(2);
+    let run_id = RunId::default();
+    let call = |id: &str| ToolCallInfo::new(run_id.clone(), StepId::new(), id, "get_weather");
+
+    let first = mw.on_before_tool_call(&call("toolu_a"), &json!({})).await;
+    assert!(matches!(first, ToolDecision::Continue), "got {first:?}");
+
+    mw.on_run_finished(&RunFinishedInfo::new(
+        &run_id,
+        &FinishReason::EndTurn,
+        &Usage::default(),
+        &[],
+    ))
+    .await;
+
+    let after = mw.on_before_tool_call(&call("toolu_b"), &json!({})).await;
+    assert!(
+        matches!(after, ToolDecision::Continue),
+        "the same call under the same run id starts a new streak, got {after:?}"
+    );
 }
 
 #[tokio::test]
@@ -231,9 +250,6 @@ async fn threshold_zero_disables_tool_call_detector() {
 
 #[tokio::test]
 async fn custom_text_predicate_starts_with_fires() {
-    // Custom predicate: "current text starts with the previous turn's text".
-    // Three turns where each turn's text is a strict superset of the prior
-    // turn's text triggers the streak.
     let turns = vec![
         tool_turn("toolu_a", json!({"q": "a"}), Some("step")),
         tool_turn("toolu_b", json!({"q": "b"}), Some("step done")),
@@ -243,7 +259,6 @@ async fn custom_text_predicate_starts_with_fires() {
     let mw = Arc::new(
         AntiLoop::new()
             .with_text_predicate(|prev, current| current.starts_with(prev))
-            // Disable the tool-call detector so only the text path can fire.
             .with_max_repeated_tool_calls(0),
     );
 
@@ -251,7 +266,7 @@ async fn custom_text_predicate_starts_with_fires() {
     match reason {
         FinishReason::Aborted(AbortReason::ToolTerminated { reason: r, .. }) => assert!(
             r.starts_with("anti-loop: assistant text repeated identically across"),
-            "got: {r}"
+            "the tool-call detector is off, so only the text path may fire, got: {r}"
         ),
         other => panic!("expected Aborted from custom predicate, got {other:?}"),
     }

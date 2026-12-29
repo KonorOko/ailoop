@@ -195,8 +195,6 @@ impl<E: std::error::Error + ProviderError> EngineError<E> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct RunError<E: std::error::Error> {
-    // Boxed to keep `Result<_, RunError<_>>` small on the success path
-    // (`clippy::result_large_err`).
     kind: Box<EngineError<E>>,
     usage: Usage,
     partial_messages: Vec<Message>,
@@ -285,8 +283,6 @@ impl<E: std::error::Error> std::fmt::Display for RunError<E> {
     }
 }
 
-// `Display` already prints the cause, so `source` skips it and goes
-// one level down; error reporters would print it twice otherwise.
 impl<E: std::error::Error> std::error::Error for RunError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.kind.source()
@@ -335,4 +331,24 @@ pub enum BuildError {
     /// silently dropping the prompt section.
     #[error("tools_with_prompt_file called with an empty tool-name list")]
     EmptyToolGroup,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ailoop_core::ResumeError;
+    use std::error::Error as _;
+
+    #[test]
+    fn run_error_source_skips_the_cause_its_display_already_prints() {
+        let resume = RunError::from(EngineError::<std::io::Error>::Resume(
+            ResumeError::NotSuspended,
+        ));
+        let source = resume.source().expect("a source below the cause");
+        assert_eq!(source.to_string(), ResumeError::NotSuspended.to_string());
+        assert_ne!(source.to_string(), resume.to_string());
+
+        let model = RunError::from(EngineError::Model(std::io::Error::other("boom")));
+        assert!(model.source().is_none());
+    }
 }

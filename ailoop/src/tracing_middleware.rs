@@ -237,9 +237,6 @@ impl ChatMiddleware for TracingMiddleware {
                     "step finished",
                 );
             }
-            // RunStarted/StepStarted/RunFinished/ToolResult are handled in
-            // their dedicated hooks where we have richer context. Avoid
-            // double-logging them through `on_chunk`.
             _ => {}
         }
     }
@@ -402,6 +399,43 @@ mod tests {
             "missing strategy field"
         );
         assert!(log.contains("input_tokens=321"), "missing compaction usage");
+    }
+
+    #[test]
+    fn chunks_reported_by_other_hooks_log_nothing_from_on_chunk() {
+        let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(BufferWriter(buffer.clone()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+
+        let mw = TracingMiddleware::new();
+        let run_id = RunId::new();
+        let step_id = StepId::new();
+        let chunks = [
+            StreamChunk::run_started(run_id.clone()),
+            StreamChunk::step_started(run_id.clone(), step_id.clone(), 0),
+            StreamChunk::tool_result(
+                run_id.clone(),
+                step_id,
+                "toolu_1",
+                ToolResultContent::text("ok"),
+            ),
+            StreamChunk::run_finished(run_id, FinishReason::EndTurn, Usage::default(), Vec::new()),
+            StreamChunk::TextDelta { delta: "hi".into() },
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            futures::executor::block_on(async {
+                for chunk in &chunks {
+                    mw.on_chunk(chunk).await;
+                }
+            });
+        });
+
+        let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains("text delta"), "{log}");
     }
 
     /// Drives a real `run_chat` with `TracingMiddleware` registered and a

@@ -39,15 +39,10 @@ where
     let stream = try_stream! {
         let mut events = events;
         let mut blocks: HashMap<u32, BlockState> = HashMap::new();
-        // Set by the `message_delta` that carries a `stop_reason`; a
-        // stream that never gets one did not finish normally.
         let mut final_stop: Option<FinishReason> = None;
         let mut saw_message_stop = false;
         let mut usage = Usage::default();
         let mut service_tier: Option<String> = None;
-        // Model that produced the turn: `message_start` names it, and a
-        // mid-stream `fallback` block replaces it with the model that
-        // continued.
         let mut served_model: Option<String> = None;
 
         while let Some(event) = events.next().await {
@@ -73,19 +68,11 @@ where
                     match content_block {
                         AnthropicBlock::Text { text } => {
                             blocks.insert(index, BlockState::Text);
-                            // Pre-populated text on cached/replayed turns:
-                            // surface it as a delta, parity with Thinking.
                             if !text.is_empty() {
                                 yield StreamChunk::TextDelta { delta: text };
                             }
                         }
                         AnthropicBlock::ToolUse { id, name, input } => {
-                            // Pre-populated args (cached/replayed turn) seed
-                            // the buffer so ContentBlockStop emits
-                            // ToolCallFinished with the parsed args even when
-                            // no input_json_delta events arrive. The empty-
-                            // object case (`{}`) is the streaming default and
-                            // deserves no delta.
                             let prepopulated_args = match &input {
                                 serde_json::Value::Null => None,
                                 serde_json::Value::Object(map) if map.is_empty() => None,
@@ -102,7 +89,6 @@ where
                             }
                         }
                         AnthropicBlock::Thinking { thinking, signature } => {
-                            // start values are usually empty; deltas fill them in.
                             blocks.insert(index, BlockState::Thinking {
                                 signature: if signature.is_empty() { None } else { Some(signature) },
                             });
@@ -111,21 +97,15 @@ where
                             }
                         }
                         AnthropicBlock::RedactedThinking { data } => {
-                            // Atomic block: emit immediately, no state needed.
                             yield StreamChunk::RedactedReasoningBlock { data };
                         }
                         AnthropicBlock::Fallback { to } => {
-                            // Audit marker for a server-side fallback;
-                            // only the model it switched to matters.
                             if let Some(to) = to {
                                 served_model = Some(to.model);
                             }
                             blocks.insert(index, BlockState::Unknown);
                         }
                         AnthropicBlock::Unknown => {
-                            // Unknown block type — track as Text-like so deltas
-                            // and stop events don't desync state, but emit
-                            // nothing.
                             blocks.insert(index, BlockState::Unknown);
                         }
                     }
@@ -156,8 +136,6 @@ where
                 AnthropicEvent::ContentBlockStop { index } => {
                     match blocks.remove(&index) {
                         Some(BlockState::ToolUse { id, name, args_buf }) => {
-                            // Invalid JSON (e.g. cut off by max_tokens)
-                            // closes as ToolCallMalformed, never as `{}`.
                             yield StreamChunk::tool_call_from_raw_args(id, name, args_buf);
                         }
                         Some(BlockState::Thinking { signature }) => {
@@ -195,8 +173,6 @@ where
                 }
             }
         }
-        // Without both signals the body may have been cut short, so it
-        // must not look like a complete turn.
         let reason = match (saw_message_stop, final_stop) {
             (true, Some(reason)) => reason,
             (true, None) => Err(AnthropicError::Interrupted {
@@ -368,8 +344,6 @@ mod tests {
 
         let chunks = run(events).await;
 
-        // Walk the chunks in order. The state machine guarantees:
-        //   thinking deltas → reasoning end (with sig) → tool call lifecycle → turn finished
         let mut iter = chunks.into_iter();
 
         match iter.next().expect("reasoning delta 1") {
@@ -529,7 +503,6 @@ mod tests {
                 assert!(matches!(reason, FinishReason::EndTurn));
                 assert_eq!(usage.input_tokens, 100);
                 assert_eq!(usage.cached_input_tokens, 25);
-                // Total = sum of breakdown when breakdown is present.
                 assert_eq!(usage.cache_creation_input_tokens, 150);
                 assert_eq!(usage.cache_creation_5m_tokens, 100);
                 assert_eq!(usage.cache_creation_1h_tokens, 50);
@@ -649,7 +622,6 @@ mod tests {
         match iter.next().expect("args delta from prepopulated input") {
             StreamChunk::ToolCallArgsDelta { call_id: id, delta } => {
                 assert_eq!(id, "toolu_cached");
-                // Serialization is deterministic for a single-key object.
                 assert_eq!(delta, r#"{"location":"SF"}"#);
             }
             other => panic!("expected ToolCallArgsDelta, got {other:?}"),
@@ -666,8 +638,6 @@ mod tests {
             }
             other => panic!("expected ToolCallFinished, got {other:?}"),
         }
-        // Empty-text or empty-args content blocks must NOT emit a delta;
-        // verify by checking the next chunk is the turn-finisher.
         match iter.next().expect("turn finished") {
             StreamChunk::TurnFinished { reason, .. } => {
                 assert!(matches!(reason, FinishReason::ToolUse));
@@ -721,9 +691,6 @@ mod tests {
         ];
 
         let chunks = run(events).await;
-        // Expected order: ToolCallStarted, ToolCallArgsDelta(streaming),
-        // ToolCallFinished, TurnFinished. No spurious args delta from
-        // the empty `input: {}`.
         let args_deltas: Vec<&StreamChunk> = chunks
             .iter()
             .filter(|c| matches!(c, StreamChunk::ToolCallArgsDelta { .. }))
@@ -1091,6 +1058,59 @@ mod tests {
         assert_eq!(
             map_stop_reason(&Some("pause_turn".into())),
             FinishReason::Other("pause_turn".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_and_signature_on_the_block_start_reach_consumer() {
+        let mut events = vec![
+            start("claude-opus-5-5"),
+            ok(AnthropicEvent::ContentBlockStart {
+                index: 0,
+                content_block: AnthropicBlock::Thinking {
+                    thinking: "so".into(),
+                    signature: "sig-start".into(),
+                },
+            }),
+            ok(AnthropicEvent::ContentBlockStop { index: 0 }),
+        ];
+        events.extend(stop("end_turn"));
+        let chunks = run(events).await;
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [
+                    StreamChunk::ReasoningDelta { delta },
+                    StreamChunk::ReasoningFinished { signature: Some(signature) },
+                    StreamChunk::TurnFinished { .. },
+                ] if delta == "so" && signature == "sig-start"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_block_type_emits_nothing() {
+        let block: AnthropicBlock = serde_json::from_value(json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_1",
+            "name": "web_search",
+            "input": {},
+        }))
+        .unwrap();
+        let mut events = vec![
+            start("claude-opus-5-5"),
+            ok(AnthropicEvent::ContentBlockStart {
+                index: 0,
+                content_block: block,
+            }),
+            ok(AnthropicEvent::ContentBlockStop { index: 0 }),
+        ];
+        events.extend(stop("end_turn"));
+        let chunks = run(events).await;
+        assert!(
+            matches!(chunks.as_slice(), [StreamChunk::TurnFinished { .. }]),
+            "{chunks:?}"
         );
     }
 }

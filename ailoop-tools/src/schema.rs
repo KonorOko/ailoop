@@ -86,12 +86,6 @@ macro_rules! impl_tuple {
     ($($ty:ident),+ $(,)?) => {
         impl<$($ty: ToolJsonType),+> ToolJsonType for ($($ty,)+) {
             fn json_type() -> Value {
-                // JSON Schema 2020-12: positional item types live under
-                // `prefixItems`; the legacy `items: [...]` array form was
-                // dropped. Both Anthropic and OpenAI tool/function-calling
-                // accept arbitrary JSON Schema, so we emit the modern form
-                // and rely on the model — not a strict validator — to read
-                // it.
                 json!({
                     "type": "array",
                     "prefixItems": [$($ty::json_type()),+]
@@ -109,3 +103,20 @@ impl_tuple!(A, B, C, D, E);
 impl_tuple!(A, B, C, D, E, F);
 impl_tuple!(A, B, C, D, E, F, G);
 impl_tuple!(A, B, C, D, E, F, G, H);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuples_list_their_item_types_under_prefix_items() {
+        assert_eq!(
+            <(i32, String)>::json_type(),
+            json!({
+                "type": "array",
+                "prefixItems": [{"type": "integer"}, {"type": "string"}]
+            }),
+            "JSON Schema 2020-12 dropped the `items: [...]` form"
+        );
+    }
+}

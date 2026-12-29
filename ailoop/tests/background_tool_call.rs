@@ -16,7 +16,7 @@ use ailoop::{
     TimeoutTool, ToolCallInfo, ToolDecision, ToolDefinition, ToolProgress, ToolResultBlock,
     ToolResultContent, Usage, UserBlock, advanced::run_chat,
 };
-use ailoop_core::testing::ScriptedModel;
+use ailoop_core::testing::{ScriptedError, ScriptedModel, ScriptedTurn};
 use ailoop_tools::{ToolContext, ToolDyn, ToolRegistry};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -315,7 +315,6 @@ async fn moved_call_frees_the_step_and_delivers_the_inbox_in_the_same_turn() {
             "run waited for the tool"
         );
 
-        // Provisional result, flagged first.
         let at = tool_result_at(&chunks, "t1");
         assert_eq!(backgrounded(&chunks, "t1"), Some(at - 1));
         assert_eq!(
@@ -323,7 +322,6 @@ async fn moved_call_frees_the_step_and_delivers_the_inbox_in_the_same_turn() {
             Some(notice("t1").as_str())
         );
         assert!(!result_of(&chunks, "t1").is_error);
-        // The steer entered when that same step closed.
         let step_of_result = match &chunks[at] {
             StreamChunk::ToolResult { step_id, .. } => step_id.clone(),
             _ => unreachable!(),
@@ -340,7 +338,6 @@ async fn moved_call_frees_the_step_and_delivers_the_inbox_in_the_same_turn() {
             [format!("result t1: {}", notice("t1")), "stop that".into()]
         );
 
-        // The tool went on; its result reaches the callback only.
         assert!(!job.token().is_cancelled());
         let result = results.recv().await.expect("callback");
         assert_eq!(Instant::now() - start, Duration::from_secs(30));
@@ -419,7 +416,6 @@ async fn real_result_goes_through_after_mut_hooks_on_both_paths() {
             }
         }))
     };
-    // Delivered to the run.
     let control = RunControl::new();
     let job = Arc::new(Job::new("job", 5));
     let mut wait = Job::new("wait", 10);
@@ -459,7 +455,6 @@ async fn real_result_goes_through_after_mut_hooks_on_both_paths() {
     );
     assert_eq!(t1[0].1.as_text(), Some(notice("t1").as_str()));
 
-    // Reported to the callback only.
     let control = RunControl::new();
     let job = Arc::new(Job::new("job", 30));
     let registry = tools([job.clone()]);
@@ -887,8 +882,7 @@ async fn result_racing_the_run_end_is_delivered_exactly_once() {
         let quick = Arc::new(Quick(Notify::new(), AtomicBool::new(false)));
         let mut registry = ToolRegistry::new();
         registry.register(quick.clone()).unwrap();
-        // A third turn for when the result lands in the last drain and
-        // the run goes on to answer it.
+        // The third turn answers a result taken in the last drain.
         let model = ScriptedModel::new([
             tool_calls_turn(&[("t1", "job")]),
             text_turn("ok"),
@@ -902,8 +896,6 @@ async fn result_racing_the_run_end_is_delivered_exactly_once() {
                     tokio::task::yield_now().await;
                 }
                 assert!(control.background_tool("t1"));
-                // Let the run go on, then release the tool at a point
-                // that varies with the round.
                 for _ in 0..(round % 20) {
                     tokio::task::yield_now().await;
                 }
@@ -926,7 +918,7 @@ async fn result_racing_the_run_end_is_delivered_exactly_once() {
         assert!(results.try_recv().is_err(), "round {round}: reported twice");
         assert!(control.is_empty(), "round {round}: left in the queue");
     }
-    // Not asserted (timing-dependent), but useful when it is run by hand.
+    // Not asserted: the split depends on timing.
     eprintln!("delivered {delivered}, not delivered {not_delivered}");
 }
 
@@ -940,17 +932,18 @@ async fn reused_call_id_does_not_mix_up_a_moved_call_and_a_new_one() {
     let registry = tools([job.clone(), other.clone()]);
     let (background, mut results) = callback();
 
-    // The first run moves `t1` and ends while it runs.
     let model = ScriptedModel::new([tool_calls_turn(&[("t1", "job")]), text_turn("ok")]);
     let mover = move_when_started(&control, &job, "t1", Duration::from_secs(1));
     collect(&model, &registry, config(&control, background.clone())).await;
     mover.await.unwrap();
 
-    // The second run calls another tool under the same id, and waits
-    // for it past the end of the first call.
     let model = ScriptedModel::new([tool_calls_turn(&[("t1", "other")]), text_turn("ok")]);
     let chunks = collect(&model, &registry, config(&control, background)).await;
-    assert_eq!(result_of(&chunks, "t1").as_text(), Some("other done"));
+    assert_eq!(
+        result_of(&chunks, "t1").as_text(),
+        Some("other done"),
+        "the second run waits past the end of the first call, which has the same id"
+    );
     assert_eq!(backgrounded(&chunks, "t1"), None);
 
     let result = results.recv().await.unwrap();
@@ -975,7 +968,7 @@ async fn cancel_tool_and_background_tool_exclude_each_other() {
             let (control, job) = (control.clone(), job.clone());
             tokio::spawn(async move {
                 job.started.notified().await;
-                // Both before the engine looks at the call again.
+                // No await between the two, so the engine cannot act on the first alone.
                 if cancel_first {
                     (control.cancel_tool("t1"), control.background_tool("t1"))
                 } else {
@@ -1061,6 +1054,50 @@ async fn dropped_run_reports_a_taken_result_as_not_delivered() {
         ["m"],
         "queued messages go back, the background result does not"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_run_reports_a_taken_result_as_delivered() {
+    let control = RunControl::new();
+    let job = Arc::new(Job::new("job", 2));
+    let mut wait = Job::new("wait", 10);
+    wait.background = false;
+    let registry = tools([job.clone(), Arc::new(wait)]);
+    let turn =
+        |chunks: Vec<StreamChunk>| -> ScriptedTurn { Ok(chunks.into_iter().map(Ok).collect()) };
+    let model = ScriptedModel::with_turns([
+        turn(tool_calls_turn(&[("t1", "job")])),
+        turn(tool_calls_turn(&[("t2", "wait")])),
+        Err(ScriptedError("permanent".into())),
+    ]);
+    let (background, mut results) = callback();
+    let mover = move_when_started(&control, &job, "t1", Duration::ZERO);
+
+    let chunks: Vec<_> = run_chat(
+        &model,
+        vec![Message::user("hi")],
+        &registry,
+        config(&control, background),
+    )
+    .await
+    .expect("run starts")
+    .collect()
+    .await;
+    mover.await.expect("the call was moved");
+
+    let Some(Err(error)) = chunks.last() else {
+        panic!("the run must fail, got {:?}", chunks.last());
+    };
+    assert!(
+        user_texts(error.partial_messages())
+            .iter()
+            .any(|text| text.contains("job done")),
+        "the run took the result before it failed"
+    );
+    let result = results.try_recv().expect("reported when the run failed");
+    assert_eq!(result.content.as_text(), Some("job done"));
+    assert!(result.delivered);
+    assert!(results.try_recv().is_err());
 }
 
 /// A run whose stream is dropped while a call it moved still runs
@@ -1179,7 +1216,6 @@ async fn background_results_go_ahead_of_queued_messages() {
         let (control, wait) = (control.clone(), wait.clone());
         tokio::spawn(async move {
             wait.started.notified().await;
-            // Before `t1` finishes.
             tokio::time::sleep(Duration::from_secs(1)).await;
             control.push(Inbound::text("m", "queued first"));
         })
@@ -1188,10 +1224,13 @@ async fn background_results_go_ahead_of_queued_messages() {
     mover.await.unwrap();
     pusher.await.unwrap();
 
-    assert!(chunks.iter().any(|c| matches!(
-        c,
-        StreamChunk::InboundDelivered { ids, .. } if ids == &["t1", "m"]
-    )));
+    assert!(
+        chunks.iter().any(|c| matches!(
+            c,
+            StreamChunk::InboundDelivered { ids, .. } if ids == &["t1", "m"]
+        )),
+        "`m` was queued before `t1` finished, and still goes after it"
+    );
     let (_, new_messages) = finish(&chunks);
     let texts = user_texts(&new_messages);
     assert_eq!(
@@ -1388,7 +1427,6 @@ async fn run_kept_going_by_on_turn_end_still_takes_background_results() {
     let registry = tools([job.clone(), Arc::new(wait)]);
     let model = ScriptedModel::new([
         tool_calls_turn(&[("t1", "job")]),
-        // Would end the run, with `t1` still running.
         text_turn("waiting"),
         tool_calls_turn(&[("t2", "wait")]),
         text_turn("done"),
@@ -1405,7 +1443,10 @@ async fn run_kept_going_by_on_turn_end_still_takes_background_results() {
         StreamChunk::InboundDelivered { ids, .. } if ids == &["t1"]
     )));
     let result = results.try_recv().expect("reported when the run ended");
-    assert!(result.delivered);
+    assert!(
+        result.delivered,
+        "`on_turn_end` kept going a run that would have ended with `t1` running"
+    );
     assert_eq!(result.content.as_text(), Some("job done"));
 }
 
@@ -1449,11 +1490,13 @@ async fn builder_background_config_is_the_default_run_options_override() {
     mover.await.unwrap();
     assert!(user_texts(&outcome.new_messages).contains(&"result t2: run t2".to_string()));
 
-    // Only the first run's callback was the builder's.
     let result = results.recv().await.unwrap();
     assert_eq!(result.call_id, "t1");
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert!(results.try_recv().is_err());
+    assert!(
+        results.try_recv().is_err(),
+        "only the first run reports to the builder's callback"
+    );
 }
 
 /// Holds the model's request for the step with `iteration` for

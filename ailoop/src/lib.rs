@@ -109,10 +109,7 @@ pub use ailoop_prompts::{Prompt, PromptBuilder, PromptError, PromptSection};
 /// `#[ailoop::async_trait]` without adding (and version-matching) that
 /// dependency themselves.
 pub use async_trait::async_trait;
-// Note: `ToolJsonType` is also re-exported above from `ailoop_derive` as
-// the derive macro of the same name. The two live in different
-// namespaces (one is a trait, one is a macro), so both can be brought
-// into scope by `use ailoop::*;` without conflict.
+
 pub use ailoop_tools::{
     CancelPolicy, ProgressSink, TimeoutTool, Tool, ToolActivation, ToolActivationError,
     ToolContext, ToolDyn, ToolJsonType, ToolRegistry, ToolRegistryError, UsageSink,

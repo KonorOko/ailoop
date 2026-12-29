@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ailoop::{
@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 /// Mock `CompletionModel` whose `chat_stream` never resolves. Used to
 /// trigger the abort signal deterministically — the engine sits in
@@ -193,9 +194,6 @@ async fn no_timeout_or_cancellation_leaves_run_unaffected() {
 
 #[tokio::test]
 async fn cancellation_wins_over_timeout_when_both_configured() {
-    // Both fire essentially simultaneously, so the abort future's
-    // `biased` ordering is what determines the winner. Cancel must win
-    // so callers can rely on `AbortReason::Cancelled`.
     let token = CancellationToken::new();
     token.cancel();
 
@@ -222,10 +220,6 @@ async fn cancellation_wins_over_timeout_when_both_configured() {
 async fn abort_during_tool_loop_preserves_prior_tool_results() {
     use ailoop_core::{AssistantBlock, UserBlock};
 
-    // Two-tool turn: the first tool runs to completion and pushes its
-    // result to `tools_result`; the second tool fires the cancellation
-    // and then hangs. The engine must persist the first tool's result
-    // in `RunFinished.new_messages` so history is consistent on resume.
     let turn = vec![
         StreamChunk::ToolCallStarted {
             call_id: "toolu_a".into(),
@@ -416,11 +410,11 @@ async fn timeout_aborts_run_inside_slow_middleware_hook() {
 /// the caller triggers via `RunConfig.cancellation`. The engine's
 /// `race_abort` drops the tool's own future when the token fires, but
 /// the spawned watcher lives independently and survives long enough
-/// to flip the observed flag.
+/// to report that it saw it.
 #[tokio::test]
 async fn tool_context_cancellation_mirrors_run_config() {
     struct ObserverTool {
-        observed: Arc<AtomicBool>,
+        observed: Arc<Notify>,
     }
 
     #[async_trait]
@@ -438,10 +432,10 @@ async fn tool_context_cancellation_mirrors_run_config() {
         }
         async fn call(&self, _: Value, ctx: &ToolContext) -> ToolResultContent {
             let token = ctx.cancellation().clone();
-            let flag = self.observed.clone();
+            let observed = self.observed.clone();
             tokio::spawn(async move {
                 token.cancelled().await;
-                flag.store(true, Ordering::SeqCst);
+                observed.notify_one();
             });
             std::future::pending::<()>().await;
             unreachable!("cancellation should drop this future before it returns")
@@ -467,7 +461,7 @@ async fn tool_context_cancellation_mirrors_run_config() {
     ];
     let model = ScriptedModel::new([turn]);
 
-    let observed = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Notify::new());
     let mut registry = ToolRegistry::new();
     registry
         .register(Arc::new(ObserverTool {
@@ -490,14 +484,9 @@ async fn tool_context_cancellation_mirrors_run_config() {
         .expect("run_chat should start");
     let _: Vec<_> = stream.collect().await;
 
-    // The tool future is dropped by `race_abort` the moment the token
-    // fires; the spawned watcher lives in the runtime independently
-    // and needs a moment to set the flag.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(
-        observed.load(Ordering::SeqCst),
-        "tool's side task must observe cancellation through ctx.cancellation()"
-    );
+    tokio::time::timeout(Duration::from_secs(5), observed.notified())
+        .await
+        .expect("tool's side task must observe cancellation through ctx.cancellation()");
 }
 
 /// Pre-existing `HookAction::Terminate` path was already covered by the

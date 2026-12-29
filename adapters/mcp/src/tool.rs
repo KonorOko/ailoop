@@ -64,9 +64,6 @@ impl ToolDyn for McpTool {
         if let serde_json::Value::Object(map) = args {
             req = req.with_arguments(map);
         }
-        // Non-object arguments (e.g. `null` from a model that decided
-        // the tool takes no inputs) are sent without `arguments`, which
-        // matches the MCP semantics for "no args".
 
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(req));
         let result = async {
@@ -131,6 +128,7 @@ pub(crate) fn stringify_content(content: &[ContentBlock]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Poll;
 
@@ -196,6 +194,22 @@ mod tests {
             _context: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
+        }
+    }
+
+    /// Keeps the `arguments` of each `tools/call` it receives.
+    struct RecordingServer {
+        received: Arc<Mutex<Vec<Option<rmcp::model::JsonObject>>>>,
+    }
+
+    impl rmcp::ServerHandler for RecordingServer {
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            self.received.lock().unwrap().push(request.arguments);
             Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
         }
     }
@@ -289,5 +303,27 @@ mod tests {
         let result = call.await.expect("call task");
         assert!(!result.is_error);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_object_arguments_are_sent() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let tool = connect_in_process(RecordingServer {
+            received: received.clone(),
+        })
+        .await;
+
+        for args in [
+            serde_json::Value::Null,
+            serde_json::json!([1]),
+            serde_json::json!("x"),
+            serde_json::json!({ "q": 1 }),
+        ] {
+            let result = tool.call(args, &ToolContext::detached()).await;
+            assert!(!result.is_error, "{result:?}");
+        }
+
+        let object = serde_json::json!({ "q": 1 }).as_object().cloned();
+        assert_eq!(*received.lock().unwrap(), vec![None, None, None, object]);
     }
 }

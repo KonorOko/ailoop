@@ -63,15 +63,12 @@ pub(crate) fn classify(
     let message = fields.message.as_deref().unwrap_or("").to_ascii_lowercase();
     let has = |token: &str| code == token || error_type == token;
 
-    // The account is out of credit, whatever the status says.
     if has("insufficient_quota") || status == Some(StatusCode::PAYMENT_REQUIRED) {
         return OpenAIApiErrorKind::QuotaExceeded;
     }
     if has("context_length_exceeded") || mentions_context_overflow(&message) {
         return OpenAIApiErrorKind::ContextOverflow;
     }
-    // Capability messages arrive as 400, 404 (OpenRouter's "No endpoints
-    // found that support ...") or 500 depending on the server.
     if features.images && mentions_unsupported_images(&message) {
         return OpenAIApiErrorKind::UnsupportedImages;
     }
@@ -85,8 +82,6 @@ pub(crate) fn classify(
         Some(StatusCode::TOO_MANY_REQUESTS) => return OpenAIApiErrorKind::RateLimit,
         Some(StatusCode::PAYLOAD_TOO_LARGE) => return OpenAIApiErrorKind::RequestTooLarge,
         Some(StatusCode::NOT_FOUND) => {
-            // Azure: `DeploymentNotFound`; on Azure the deployment is
-            // the model.
             return if has("model_not_found")
                 || has("DeploymentNotFound")
                 || message.contains("model")
@@ -101,8 +96,6 @@ pub(crate) fn classify(
         _ => {}
     }
 
-    // No decisive status (a stream event, or a 400/422): use the code.
-    // Azure mixes OpenAI's snake_case codes with PascalCase ones.
     match code {
         "invalid_api_key" | "401" | "Unauthorized" => OpenAIApiErrorKind::Authentication,
         "403" | "PermissionDenied" => OpenAIApiErrorKind::Permission,
@@ -138,9 +131,6 @@ pub(crate) fn classify(
 }
 
 fn mentions_context_overflow(message: &str) -> bool {
-    // OpenAI: "maximum context length is N tokens"; llama.cpp: "exceeds
-    // the available context size"; LM Studio: "greater than the context
-    // length"; vLLM: "longer than the model's context length".
     message.contains("maximum context length")
         || message.contains("context size")
         || message.contains("greater than the context length")
@@ -328,7 +318,6 @@ mod tests {
             parse_retry_after(&headers(&[("retry-after", "7")])),
             Some(Duration::from_secs(7))
         );
-        // HTTP-date form is not parsed.
         assert_eq!(
             parse_retry_after(&headers(&[(
                 "retry-after",
@@ -371,7 +360,6 @@ mod tests {
                 error_type: Some("t".into()),
             }
         );
-        // OpenRouter: numeric code.
         assert_eq!(
             parse_error_fields(&json!({"error":{"code":401,"message":"No auth"}})).code,
             Some("401".into())
@@ -521,8 +509,6 @@ mod tests {
         );
     }
 
-    // Azure OpenAI bodies, ported from the former `ailoop-azure-openai`.
-
     #[test]
     fn azure_rate_limit_with_retry_after_ms() {
         let body =
@@ -559,6 +545,13 @@ mod tests {
     }
 
     #[test]
+    fn azure_missing_deployment_is_model_not_found_without_its_code() {
+        let body =
+            r#"{"error":{"code":"404","message":"The requested deployment was not found."}}"#;
+        assert_eq!(kind_of(404, body, ALL), OpenAIApiErrorKind::ModelNotFound);
+    }
+
+    #[test]
     fn azure_content_filter() {
         let body = r#"{"error":{"message":"The response was filtered due to the prompt triggering Azure OpenAI's content management policy.","type":null,"param":"prompt","code":"content_filter","status":400,"innererror":{"code":"ResponsibleAIPolicyViolation"}}}"#;
         assert_eq!(kind_of(400, body, ALL), OpenAIApiErrorKind::ContentFilter);
@@ -591,7 +584,6 @@ mod tests {
             kind_of(418, future, ALL),
             OpenAIApiErrorKind::Other("FutureCode".into())
         );
-        // Older Azure API versions omit `code`.
         let no_code = r#"{"error":{"message":"some message"}}"#;
         assert_eq!(
             kind_of(418, no_code, ALL),
@@ -619,6 +611,65 @@ mod tests {
                 assert_eq!(message, "<html>Azure Front Door 502</html>");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn capability_message_wins_over_a_server_error_status() {
+        let body = r#"{"error":{"message":"this model does not support tools"}}"#;
+        assert_eq!(
+            kind_of(500, body, ALL),
+            OpenAIApiErrorKind::UnsupportedTools
+        );
+    }
+
+    #[test]
+    fn codes_in_either_casing_classify_without_a_status() {
+        use OpenAIApiErrorKind as Kind;
+        for (code, expected) in [
+            ("invalid_api_key", Kind::Authentication),
+            ("Unauthorized", Kind::Authentication),
+            ("PermissionDenied", Kind::Permission),
+            ("rate_limit_exceeded", Kind::RateLimit),
+            ("model_not_found", Kind::ModelNotFound),
+            ("DeploymentNotFound", Kind::ModelNotFound),
+            ("content_policy_violation", Kind::ContentFilter),
+            ("ResponsibleAIPolicyViolation", Kind::ContentFilter),
+            ("request_too_large", Kind::RequestTooLarge),
+            ("server_error", Kind::ServerError),
+            ("InternalServerError", Kind::ServerError),
+            ("invalid_request_error", Kind::InvalidRequest),
+            ("BadRequest", Kind::InvalidRequest),
+        ] {
+            let fields = ErrorFields {
+                code: Some(code.into()),
+                ..Default::default()
+            };
+            assert_eq!(classify(None, &fields, ALL), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn context_overflow_is_read_from_each_server_message() {
+        for (server, message) in [
+            ("OpenAI", "This model's maximum context length is 8 tokens."),
+            ("llama.cpp", "request exceeds the available context size"),
+            (
+                "LM Studio",
+                "tokens to keep is greater than the context length",
+            ),
+            ("vLLM", "prompt is longer than the model's context length"),
+            (
+                "Azure",
+                "Your input exceeds the context window of this model.",
+            ),
+        ] {
+            let body = json!({"error":{"message": message}}).to_string();
+            assert_eq!(
+                kind_of(400, &body, ALL),
+                OpenAIApiErrorKind::ContextOverflow,
+                "{server}"
+            );
         }
     }
 }

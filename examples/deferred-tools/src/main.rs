@@ -88,8 +88,6 @@ async fn reverse(text: String) -> String {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = RetryingModel::new(AnthropicClient::from_env()?.model("claude-sonnet-4-6"));
 
-    // Register every tool, but expose only `search_tools` initially.
-    // The model has to discover and activate the others on demand.
     let mut chat = Conversation::builder(model)
         .system_prompt(
             "You have access to a `search_tools` meta-tool. The list of tools you see is \

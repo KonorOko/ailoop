@@ -285,8 +285,6 @@ mod tests {
 
     #[test]
     fn server_fallbacks_are_sent_for_any_model() {
-        // No model table: an id without a server-side fallback still
-        // gets the parameter, so the setting is never dropped silently.
         let m = AnthropicClient::new("key".into())
             .model("claude-haiku-5-5")
             .server_fallbacks(true);
