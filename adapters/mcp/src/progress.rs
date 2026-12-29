@@ -90,6 +90,7 @@ impl HeldDelivery<'_> {
 }
 
 /// Keeps a token routed; unregisters it on drop.
+#[must_use = "dropping it stops the progress of the call"]
 pub(crate) struct Registration {
     router: ProgressRouter,
     token: String,
