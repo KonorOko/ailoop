@@ -10,6 +10,9 @@
 //!
 //! - Stdio transport via `tokio::process::Command`.
 //! - `tools/list` discovery + `tools/call` invocation.
+//!   [`McpConnection::list_tools`] returns the tools ready to register;
+//!   [`McpConnection::discover_tools`] adds what the server says about
+//!   each one.
 //! - Engine-facing names follow the Claude Desktop convention
 //!   `mcp__<server_label>__<tool_name>`. Characters outside
 //!   `[A-Za-z0-9_-]` are sanitized to `_`; over-long composed names
@@ -29,6 +32,9 @@
 //!
 //! - [`McpConnection`] / [`McpConnectionBuilder`] — spawn an MCP
 //!   server child process and complete the `initialize` handshake.
+//!   [`McpConnection`] documents how long the server lives.
+//! - [`DiscoveredTool`] — one tool with its name at the server, its
+//!   title and its read-only hint.
 //! - [`McpTool`] — `ToolDyn` wrapper around one discovered tool.
 //! - [`McpError`] — failure surface of connection setup and
 //!   discovery. Per-tool runtime failures map to a

@@ -14,9 +14,34 @@ use crate::tool::McpTool;
 
 /// Live connection to an MCP server over stdio.
 ///
-/// Wraps the `rmcp` peer behind an [`Arc`] so the connection survives
-/// for as long as any tool wrapper derived from it is alive. Dropping
-/// the last reference closes the underlying child process.
+/// # Lifetime of the server
+///
+/// The server process runs for as long as the connection or any tool
+/// obtained from it is alive: every tool holds a reference to the
+/// connection, so dropping the `McpConnection` alone does not stop the
+/// server while a tool is still registered somewhere.
+///
+/// Dropping the last reference starts the shutdown and returns without
+/// waiting for it. The server's stdin is closed and it gets up to 3
+/// seconds to exit; on macOS and Linux it then gets a `SIGTERM` and up to
+/// 3 more seconds; if it is still running, it is killed.
+///
+/// On Windows the shutdown covers the server and every process it
+/// started. On macOS and Linux the signals reach only the process that
+/// was launched: a server started by a launcher in between has to exit by
+/// itself when its stdin ends, or be stopped by the launcher.
+///
+/// # When the application exits
+///
+/// The shutdown runs on the Tokio runtime the connection was made on, so
+/// it only completes while that runtime is alive. What happens to a server
+/// that is still running when the application ends, whether it exits right
+/// after dropping the connection or is killed, depends on the system:
+///
+/// - On Windows, the server and every process it started end with the
+///   application.
+/// - On macOS and Linux, the server's stdin is closed and nothing else: a
+///   server that does not exit when its stdin ends is left running.
 pub struct McpConnection {
     server_label: String,
     inner: Arc<RunningService<RoleClient, ProgressRouter>>,
@@ -76,7 +101,9 @@ impl McpConnection {
     /// [`ToolDyn::backgroundable`](ailoop_tools::ToolDyn::backgroundable)
     /// as set with [`McpConnectionBuilder::backgroundable`].
     ///
-    /// [`Self::discover_tools`] also reports what the server says about each.
+    /// [`Self::discover_tools`] also reports what the server says about
+    /// each. Its errors, and when it may return a cached list, apply here
+    /// too.
     pub async fn list_tools(&self) -> Result<Vec<Arc<dyn ToolDyn>>, McpError> {
         let discovered = self.discover_tools().await?;
         Ok(discovered.into_iter().map(|found| found.tool).collect())
@@ -97,11 +124,19 @@ impl McpConnection {
     /// treated as a tool that does modify its environment. The title is
     /// passed through as received, even when empty.
     ///
+    /// If the server sends its list with a time to live (`ttlMs`), the
+    /// list is cached for that long, 24 hours at most, or until the server
+    /// notifies that its tools changed. Meanwhile this may answer without
+    /// asking the server. If the connection has closed, it may return the
+    /// cached list even after it expired, so a successful answer does not
+    /// prove that the server is still there.
+    ///
     /// # Errors
     ///
     /// [`McpError::Service`] if the `tools/list` request fails, for
-    /// example because the server answered with an error or the
-    /// connection closed. No partial list is returned.
+    /// example because the server answered with an error, or because the
+    /// connection closed and there is no cached list to return. No partial
+    /// list is returned.
     pub async fn discover_tools(&self) -> Result<Vec<DiscoveredTool>, McpError> {
         let tools = self
             .inner
@@ -183,7 +218,8 @@ impl McpConnectionBuilder {
     /// Whether calls to this server's tools may be moved to the
     /// background (`RunControl::background_tool`); see
     /// [`ToolDyn::backgroundable`](ailoop_tools::ToolDyn::backgroundable).
-    /// Applies to every tool [`McpConnection::list_tools`] returns.
+    /// Applies to every tool [`McpConnection::list_tools`] and
+    /// [`McpConnection::discover_tools`] return.
     /// Defaults to `false`: turn it on only for a server whose calls
     /// can finish on their own after the run moves on (MCP has no
     /// per-tool hint for this).
@@ -195,6 +231,30 @@ impl McpConnectionBuilder {
     /// Spawn the MCP server child process and complete the
     /// `initialize` handshake. Returns a connected [`McpConnection`]
     /// ready for tool discovery.
+    ///
+    /// On Windows, the server and every process it starts are tied to the
+    /// application and end with it, also when it is killed. If the
+    /// application has no console, the server starts without opening one;
+    /// if it has one, the server shares it, so what the server writes to
+    /// stderr shows up there. For the other systems, and for how the
+    /// server is stopped, see [`McpConnection`].
+    ///
+    /// There is no built-in timeout: a server that never answers keeps
+    /// this waiting. Dropping the future, for example with
+    /// `tokio::time::timeout`, kills the server without the grace period
+    /// that dropping a connection gives it. As there, on macOS and Linux
+    /// that reaches only the process that was launched, and the runtime
+    /// has to stay alive for it to happen.
+    ///
+    /// # Errors
+    ///
+    /// - [`McpError::TransportCreation`] if no
+    ///   [`command`](Self::command) was set or the process could not be
+    ///   started, for example because the executable was not found.
+    /// - [`McpError::Service`] if the handshake failed, for example
+    ///   because the server exited, answered with an error or chose a
+    ///   protocol version this crate does not know. The server is killed,
+    ///   as when the future is dropped.
     pub async fn connect(mut self) -> Result<McpConnection, McpError> {
         let exe = self
             .command
