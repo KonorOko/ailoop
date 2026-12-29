@@ -129,8 +129,6 @@ impl OnlineCalibratedTokenizer {
         *ratio = (1.0 - self.alpha) * (*ratio) + self.alpha * sample;
     }
 
-    // Poisoning only means another thread panicked mid-update; the
-    // ratio itself is still a valid `f32`.
     fn read_ratio(&self) -> RwLockReadGuard<'_, f32> {
         self.ratio.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -156,10 +154,6 @@ impl Default for OnlineCalibratedTokenizer {
 impl Tokenizer for OnlineCalibratedTokenizer {
     fn count_text(&self, text: &str) -> usize {
         let ratio = self.ratio();
-        // `ceil` so the budget never undershoots on tiny strings — a
-        // single-char text under ratio 0.25 still counts as 1 token,
-        // matching what the model would charge for any non-empty
-        // input.
         ((text.len() as f32) * ratio).ceil() as usize
     }
 }
@@ -180,8 +174,6 @@ mod tests {
             "fresh tokenizer ratio: {}",
             t.ratio()
         );
-        // 12 chars at 0.25 = 3 tokens. `ceil` keeps non-empty inputs
-        // from rounding to zero.
         assert_eq!(t.count_text("hello world!"), 3);
         assert_eq!(t.count_text("a"), 1);
         assert_eq!(t.count_text(""), 0);
@@ -194,7 +186,6 @@ mod tests {
     #[test]
     fn observe_converges_toward_steady_state() {
         let t = OnlineCalibratedTokenizer::new();
-        // Truth ratio: 0.5 tokens/char (twice the default).
         for _ in 0..50 {
             t.observe(1000, 500);
         }
@@ -227,12 +218,27 @@ mod tests {
         assert!((t.ratio() - 0.80).abs() < 1e-6);
     }
 
+    #[test]
+    fn a_poisoned_lock_still_reads_and_updates() {
+        let t = OnlineCalibratedTokenizer::new().with_alpha(1.0);
+        std::thread::scope(|s| {
+            let poisoner = s.spawn(|| {
+                let _guard = t.write_ratio();
+                panic!("poisoning the ratio lock");
+            });
+            assert!(poisoner.join().is_err());
+        });
+        assert!(t.ratio.is_poisoned());
+        assert!((t.ratio() - DEFAULT_INITIAL_RATIO).abs() < f32::EPSILON);
+        t.observe(100, 30);
+        assert!((t.ratio() - 0.30).abs() < 1e-6);
+    }
+
     /// Custom starting ratios are honoured for callers who already
     /// know the model's regime and want to skip the bootstrap noise.
     #[test]
     fn with_initial_ratio_seeds_estimate() {
         let t = OnlineCalibratedTokenizer::with_initial_ratio(0.5);
-        // 100 chars at 0.5 = 50 tokens.
         assert_eq!(t.count_text(&"x".repeat(100)), 50);
     }
 
@@ -246,16 +252,12 @@ mod tests {
     fn online_calibration_tracks_streamed_usage() {
         let t = OnlineCalibratedTokenizer::new();
 
-        // Default ratio is 0.25, so a 200-char input is sized at 50
-        // tokens.
         assert_eq!(t.count_text(&"x".repeat(200)), 50);
 
-        // Stream of provider responses telling us the true rate is ~0.4.
         for _ in 0..40 {
             t.observe(200, 80);
         }
 
-        // Same 200-char input now sizes much closer to 80 tokens.
         let new_estimate = t.count_text(&"x".repeat(200));
         assert!(
             (75..=81).contains(&new_estimate),

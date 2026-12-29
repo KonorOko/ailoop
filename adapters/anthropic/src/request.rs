@@ -41,9 +41,6 @@ pub(crate) fn build_body(model: &str, req: &ChatRequest, shape: Shape) -> serde_
         body.insert("stop_sequences".into(), json!(req.stop_sequences));
     }
 
-    // Anthropic carries `disable_parallel_tool_use` *inside* the
-    // tool_choice object, so emitting one without the other still has
-    // to materialise a tool_choice (defaulting to `auto`).
     if req.tool_choice.is_some() || req.parallel_tool_use.is_some() {
         body.insert(
             "tool_choice".into(),
@@ -86,7 +83,6 @@ fn cache_control_value(cc: &CacheControl) -> Value {
 }
 
 fn ttl_string_for(d: Duration) -> &'static str {
-    // Anthropic supports exactly two TTL strings; round to the closer.
     let secs = d.as_secs();
     let five_min = 5 * 60;
     let one_hour = 60 * 60;
@@ -105,8 +101,6 @@ fn insert_cache_control(obj: &mut serde_json::Map<String, Value>, cc: Option<&Ca
 
 fn to_anthropic_system(prompt: &SystemPrompt) -> Value {
     match prompt {
-        // Plain string — wire-compatible with the pre-caching shape so
-        // existing fixtures and zero-cache-control callers see no diff.
         SystemPrompt::Plain(s) => json!(s),
         SystemPrompt::Blocks(blocks) => {
             json!(
@@ -116,8 +110,6 @@ fn to_anthropic_system(prompt: &SystemPrompt) -> Value {
                     .collect::<Vec<_>>()
             )
         }
-        // SystemPrompt is `#[non_exhaustive]`; future variants degrade
-        // to an empty system on the wire rather than failing the build.
         _ => json!(""),
     }
 }
@@ -204,8 +196,6 @@ fn to_anthropic_user_block(block: &UserBlock) -> serde_json::Value {
             insert_cache_control(&mut obj, cache_control.as_ref());
             Value::Object(obj)
         }
-        // UserBlock is `#[non_exhaustive]`; future variants are dropped
-        // until the adapter learns to translate them.
         _ => Value::Null,
     }
 }
@@ -228,8 +218,6 @@ fn to_anthropic_source(source: &Source) -> Value {
             "type": "file",
             "file_id": id,
         }),
-        // Source is `#[non_exhaustive]`; future variants are dropped
-        // until the adapter learns to translate them.
         _ => Value::Null,
     }
 }
@@ -247,8 +235,6 @@ fn to_anthropic_tool_result_block(block: &ToolResultBlock) -> Value {
             "type": "image",
             "source": to_anthropic_source(source),
         }),
-        // ToolResultBlock is `#[non_exhaustive]`; future variants are
-        // dropped until the adapter learns to translate them.
         _ => Value::Null,
     }
 }
@@ -280,10 +266,6 @@ fn to_anthropic_assistant_block(block: &AssistantBlock) -> serde_json::Value {
             Value::Object(obj)
         }
         AssistantBlock::Reasoning { text, signature } => {
-            // Anthropic requires the signature verbatim when this block lives
-            // in a turn that the next request continues with tool_result.
-            // Default to empty when absent (e.g. block was constructed from a
-            // snapshot or another provider) — the API will validate.
             let sig = signature.as_deref().unwrap_or("");
             json!({
                 "type": "thinking",
@@ -295,8 +277,6 @@ fn to_anthropic_assistant_block(block: &AssistantBlock) -> serde_json::Value {
             "type": "redacted_thinking",
             "data": data,
         }),
-        // AssistantBlock is `#[non_exhaustive]`; future variants are
-        // dropped until the adapter learns to translate them.
         _ => Value::Null,
     }
 }
@@ -320,8 +300,6 @@ fn to_anthropic_tool_choice(
         ToolChoice::None => {
             obj.insert("type".into(), json!("none"));
         }
-        // ToolChoice is `#[non_exhaustive]`; future variants degrade to
-        // `auto` so the request does not error out at adapter level.
         _ => {
             obj.insert("type".into(), json!("auto"));
         }
@@ -564,6 +542,14 @@ mod tests {
     }
 
     #[test]
+    fn other_ttls_round_to_the_closer_of_5m_and_1h() {
+        for (secs, expected) in [(0, "5m"), (1949, "5m"), (1951, "1h"), (86_400, "1h")] {
+            let cc = CacheControl::EphemeralWithTtl(Duration::from_secs(secs));
+            assert_eq!(cache_control_value(&cc)["ttl"], json!(expected), "{secs}s");
+        }
+    }
+
+    #[test]
     fn user_text_without_cache_control_omits_field() {
         let block = UserBlock::text("plain");
         let json = to_anthropic_user_block(&block);
@@ -595,7 +581,6 @@ mod tests {
             json!([{ "type": "text", "text": "70F" }]),
             "tool_result content must always be an array of typed blocks",
         );
-        // is_error is omitted when false to match Anthropic's default.
         assert!(json.get("is_error").is_none());
     }
 
@@ -942,7 +927,6 @@ mod tests {
             json!({ "effort": "max", "task_budget": { "total": 30000 } })
         );
 
-        // Nested objects merge rather than replace.
         let mut map = body.as_object().unwrap().clone();
         merge_param(
             &mut map,

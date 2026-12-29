@@ -232,10 +232,6 @@ fn classify_kind(
     retry_after: Option<Duration>,
 ) -> RetryClassification {
     match kind {
-        // Overloaded / rate limit / generic api_error are the canonical
-        // transient signals on Anthropic. `Other(_)` is conservative —
-        // unknown kinds default to transient so we don't strand a request
-        // on a future error type that's actually retryable.
         AnthropicApiErrorKind::Overloaded
         | AnthropicApiErrorKind::RateLimit
         | AnthropicApiErrorKind::ServerError
@@ -267,7 +263,6 @@ impl Retryable for AnthropicError {
             AnthropicError::Http(_) | AnthropicError::Interrupted { .. } => {
                 RetryClassification::Transient { retry_after: None }
             }
-            // Parse failures are deterministic — retrying won't change the bytes.
             AnthropicError::Sse(_) | AnthropicError::Json(_) | AnthropicError::Config(_) => {
                 RetryClassification::Permanent
             }
@@ -385,6 +380,34 @@ mod tests {
     }
 
     #[test]
+    fn api_error_is_transient() {
+        let err = AnthropicError::Provider {
+            kind: AnthropicApiErrorKind::from_error_type("api_error"),
+            message: "internal".into(),
+        };
+        assert_eq!(
+            err.retry_classification(),
+            RetryClassification::Transient { retry_after: None },
+        );
+    }
+
+    #[test]
+    fn parse_failures_are_permanent() {
+        let json = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let utf8 = String::from_utf8(vec![0xff]).unwrap_err();
+        for err in [
+            AnthropicError::Json(json),
+            AnthropicError::Sse(eventsource_stream::EventStreamError::Utf8(utf8)),
+        ] {
+            assert_eq!(
+                err.retry_classification(),
+                RetryClassification::Permanent,
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn context_overflow_is_permanent() {
         let err = AnthropicError::Api {
             status: StatusCode::BAD_REQUEST,
@@ -438,7 +461,6 @@ mod tests {
             ),
             AnthropicApiErrorKind::InvalidRequest,
         );
-        // The phrase only means overflow on an invalid_request_error.
         assert_eq!(
             AnthropicApiErrorKind::from_error("api_error", "prompt is too long"),
             AnthropicApiErrorKind::ServerError,
@@ -528,8 +550,6 @@ mod tests {
             .await,
             1
         );
-        // Control: a transient error on the same harness is retried up
-        // to `max_attempts`, so the assertion above is not vacuous.
         assert_eq!(
             calls_through_retrying_model(|| AnthropicError::Api {
                 status: StatusCode::from_u16(529).unwrap(),
@@ -538,7 +558,8 @@ mod tests {
                 retry_after: None,
             })
             .await,
-            3
+            3,
+            "control: a transient error is retried up to max_attempts",
         );
     }
 
@@ -552,7 +573,6 @@ mod tests {
                 "{error_type}",
             );
         }
-        // An outage that mentions billing is still an outage.
         assert_eq!(
             AnthropicApiErrorKind::from_error("overloaded_error", message),
             AnthropicApiErrorKind::Overloaded,
