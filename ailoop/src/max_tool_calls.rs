@@ -49,8 +49,6 @@ impl MaxToolCalls {
     }
 
     fn counts(&self) -> MutexGuard<'_, HashMap<RunId, usize>> {
-        // Poisoning only means another thread panicked mid-update; the
-        // map itself is still consistent.
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -176,7 +174,6 @@ mod tests {
         let run_b = RunId::new();
         let step = StepId::new();
 
-        // Saturate run A.
         for _ in 0..2 {
             assert!(matches!(
                 mw.on_before_tool_call(
@@ -188,7 +185,6 @@ mod tests {
             ));
         }
 
-        // Run B is unaffected.
         assert!(matches!(
             mw.on_before_tool_call(
                 &ToolCallInfo::new(run_b.clone(), step.clone(), "toolu_test", "t"),
@@ -198,13 +194,31 @@ mod tests {
             ToolDecision::Continue
         ));
 
-        // Run A's next call still trips.
         assert!(matches!(
             mw.on_before_tool_call(
                 &ToolCallInfo::new(run_a.clone(), step.clone(), "toolu_test", "t"),
                 &json!({})
             )
             .await,
+            ToolDecision::Terminate { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_lock_keeps_the_counts() {
+        let mw = MaxToolCalls::new(1);
+        let call = ToolCallInfo::new(RunId::new(), StepId::new(), "toolu_test", "t");
+        mw.on_before_tool_call(&call, &json!({})).await;
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = mw.counts.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(mw.counts.is_poisoned());
+
+        assert!(matches!(
+            mw.on_before_tool_call(&call, &json!({})).await,
             ToolDecision::Terminate { .. }
         ));
     }
