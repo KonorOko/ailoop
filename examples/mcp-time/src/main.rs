@@ -24,8 +24,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
          timezone-related questions.",
     );
 
-    // Every tool the MCP server exposes is registered as `Arc<dyn ToolDyn>`,
-    // discoverable by name in the running conversation.
     for tool in mcp.list_tools().await? {
         builder = builder.tool_dyn(tool);
     }

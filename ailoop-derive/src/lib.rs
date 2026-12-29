@@ -124,8 +124,6 @@ fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
             continue;
         };
         let raw = s.value();
-        // `///` desugars to `#[doc = " text"]`; drop that conventional single
-        // leading space so the rendered description matches the source.
         let line = raw.strip_prefix(' ').unwrap_or(&raw).to_string();
         lines.push(line);
     }
@@ -205,7 +203,6 @@ impl Parse for MacroArgs {
         let mut cancel_await = false;
         let mut stopped_result = None;
 
-        // If the input is empty, return default values
         if input.is_empty() {
             return Ok(MacroArgs {
                 name,
@@ -419,11 +416,6 @@ fn fallback_via_trait(ty: &Type) -> proc_macro2::TokenStream {
 fn get_json_type(ty: &Type) -> proc_macro2::TokenStream {
     match ty {
         Type::Tuple(tuple) => {
-            // JSON Schema 2020-12 uses `prefixItems` for positional item
-            // types; the legacy `items: [...]` array form is no longer
-            // valid. Anthropic and OpenAI tool definitions accept arbitrary
-            // JSON Schema and route it to the model rather than a strict
-            // validator, so the modern form is the portable choice.
             let inner: Vec<proc_macro2::TokenStream> =
                 tuple.elems.iter().map(get_json_type).collect();
             quote! {
@@ -453,9 +445,6 @@ fn get_json_type(ty: &Type) -> proc_macro2::TokenStream {
                     quote! { ::serde_json::json!({"type": "array"}) }
                 }
                 "Option" => {
-                    // `Option<T>` only affects required-ness; the schema
-                    // describes the inner type. The proc macro keeps
-                    // optional params out of the `required` list separately.
                     if let Some(inner_ty) = first_generic_type(&segment.arguments) {
                         return get_json_type(inner_ty);
                     }
@@ -586,12 +575,6 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
     let mut param_descriptions: Vec<String> = Vec::new();
     let mut json_types: Vec<proc_macro2::TokenStream> = Vec::new();
 
-    // Detect a trailing `ctx: &ToolContext` parameter. When present,
-    // the macro routes the engine-supplied `ToolContext` through to
-    // the user's function and excludes it from the generated `Args`
-    // struct (the model never sees this parameter). When absent, the
-    // generated `Tool::call` still receives the context, bound to
-    // `_ctx` so the trait signature is uniform.
     let total_inputs = input_fn.sig.inputs.len();
     let takes_ctx = match input_fn.sig.inputs.iter().next_back() {
         Some(syn::FnArg::Typed(pat_type)) => is_tool_context_ref(&pat_type.ty),
@@ -605,7 +588,6 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
 
     for (idx, arg) in input_fn.sig.inputs.iter_mut().enumerate() {
         if takes_ctx && idx == payload_inputs {
-            // Skip the trailing ctx param — it is not a model-visible argument.
             continue;
         }
         let syn::FnArg::Typed(pat_type) = arg else {
@@ -625,9 +607,6 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
             .or_else(|| extract_doc_comment(&pat_type.attrs))
             .unwrap_or_default();
 
-        // Rust forbids `#[doc = ...]` (and `///`) attributes on fn
-        // parameters at compile time, so strip them after harvesting the
-        // description — they only exist for the macro to read.
         pat_type.attrs.retain(|a| !a.path().is_ident("doc"));
 
         param_names.push(param_name);
@@ -636,9 +615,6 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
         json_types.push(json_type);
     }
 
-    // Required-ness: explicit `required(...)` from the attribute wins; if
-    // omitted, infer from parameter types — anything not `Option<T>` is
-    // required.
     let required_args: Vec<String> = match args.required {
         Some(explicit) => explicit,
         None => param_names
@@ -715,11 +691,6 @@ pub fn ailoop_tool(args: TokenStream, input: TokenStream) -> TokenStream {
         }
     });
 
-    // Build the per-parameter property objects at runtime. Each `json_type`
-    // expression evaluates to a `serde_json::Value`; we splice the
-    // description in as an extra key. Per-parameter Values are inserted
-    // into a `Map` so the final `serde_json::json!` call sees a complete,
-    // ordered properties object.
     let property_inserts = param_names
         .iter()
         .zip(json_types.iter())

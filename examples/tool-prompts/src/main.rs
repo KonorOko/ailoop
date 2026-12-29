@@ -21,15 +21,10 @@
 use ailoop::{Conversation, RetryingModel, ailoop_tool};
 use ailoop_anthropic::AnthropicClient;
 
-// ---------- 1:1 (single tool, single guide) ----------------------------------
-
 #[ailoop_tool(description = "Run a web search and return the top result snippets.")]
 async fn web_search(query: String) -> String {
-    // Stub — pretend we fetched something useful.
     format!("(stub) results for '{query}'")
 }
-
-// ---------- Group: every editor shares the same edit-files guide -------------
 
 #[ailoop_tool(description = "Read an Excel sheet and return its contents as text.")]
 async fn excel_read(path: String) -> String {
@@ -55,8 +50,7 @@ async fn pdf_edit(path: String, page: u32, find: String, replace: String) -> Str
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = RetryingModel::new(AnthropicClient::from_env()?.model("claude-sonnet-4-6"));
 
-    // Resolve paths relative to the example's manifest dir so the
-    // binary can be launched from anywhere in the workspace.
+    // So the example runs from any directory, not only the workspace's.
     let prompts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompts");
 
     let mut chat = Conversation::builder(model)
@@ -65,43 +59,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              edit Office documents. Follow every guide that applies to the tools \
              you choose to call.",
         )
-        // ---- 1:1 ----
-        // `web_search` is the only tool that needs `web-search.md`, so
-        // the 1:1 sugar fits: registers the tool AND attaches the
-        // guide in one call.
         .tool_with_prompt_file(WebSearch, prompts_dir.join("web-search.md"))
-        // ---- Group + layering ----
-        // The four editor tools share `edit-files.md`. The Excel
-        // family additionally has its own quirks captured in
-        // `excel.md`. Tools are registered with plain `.tool(...)`;
-        // the guides are attached as groups in a separate step.
         .tool(ExcelRead)
         .tool(ExcelEdit)
         .tool(WordEdit)
         .tool(PdfEdit)
-        // Shared group guide — appears once per turn when at least
-        // one editor is active, no matter how many.
         .tools_with_prompt_file(
             ["excel_read", "excel_edit", "word_edit", "pdf_edit"],
             prompts_dir.join("edit-files.md"),
         )
-        // Layered Excel-only guide — also appears at most once. With
-        // both groups registered, render order follows the
-        // registration order on the builder: edit-files.md first
-        // (above), then excel.md (below).
         .tools_with_prompt_file(["excel_read", "excel_edit"], prompts_dir.join("excel.md"))
         .build()?;
 
-    // A prompt that exercises the editor group: `excel_edit` is
-    // active, so the rendered system prompt for this turn is:
-    //
-    //   <base prompt>
-    //   <edit-files.md>   (group with editors; intersection: excel_edit)
-    //   <excel.md>        (excel-only group; intersection: excel_edit)
-    //
-    // `web-search.md` does NOT appear because `web_search` was not
-    // called — the section is gated on its tool being in `req.tools`
-    // for the turn.
     let outcome = chat
         .run("Set cell B7 of /tmp/report.xlsx to 42 and tell me what you did.")
         .await?;
