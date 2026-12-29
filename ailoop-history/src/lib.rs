@@ -57,9 +57,4 @@ pub use history_store::{
 };
 pub use snapshot::ConversationSnapshot;
 
-// `Tokenizer` lives in `ailoop-core` (its canonical home alongside
-// `Message`). Re-export at the root so callers wiring
-// `HistoryBuilder::tokenizer` can stay on this crate's import
-// surface without dragging `ailoop-core` into their dep tree.
-// `CharTokenizer` is the dev/test fallback.
 pub use ailoop_core::{CharTokenizer, Tokenizer};
