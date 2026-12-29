@@ -5,6 +5,7 @@ use ailoop_tools::ToolDyn;
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
 use tokio::process::Command;
 
+use crate::discovery::DiscoveredTool;
 use crate::errors::McpError;
 use crate::launch;
 use crate::naming;
@@ -74,7 +75,34 @@ impl McpConnection {
     /// Every tool reports
     /// [`ToolDyn::backgroundable`](ailoop_tools::ToolDyn::backgroundable)
     /// as set with [`McpConnectionBuilder::backgroundable`].
+    ///
+    /// [`Self::discover_tools`] also reports what the server says about each.
     pub async fn list_tools(&self) -> Result<Vec<Arc<dyn ToolDyn>>, McpError> {
+        let discovered = self.discover_tools().await?;
+        Ok(discovered.into_iter().map(|found| found.tool).collect())
+    }
+
+    /// Like [`Self::list_tools`], with what the server says about each
+    /// tool: its name at the server, its title and its `readOnlyHint`.
+    /// Tools come in the order the server lists them, and each
+    /// [`DiscoveredTool::tool`] is named, tagged and configured as
+    /// [`Self::list_tools`] describes.
+    ///
+    /// [`DiscoveredTool::name`] is the name at the server, not the one
+    /// the engine sees (`tool.name()`). The title and
+    /// [`DiscoveredTool::read_only_hint`] are the server's claims, not a
+    /// guarantee: the MCP specification asks clients not to make
+    /// decisions based on them when the server is not trusted. A `None`
+    /// hint means the server did not say, and the specification has it
+    /// treated as a tool that does modify its environment. The title is
+    /// passed through as received, even when empty.
+    ///
+    /// # Errors
+    ///
+    /// [`McpError::Service`] if the `tools/list` request fails, for
+    /// example because the server answered with an error or the
+    /// connection closed. No partial list is returned.
+    pub async fn discover_tools(&self) -> Result<Vec<DiscoveredTool>, McpError> {
         let tools = self
             .inner
             .list_all_tools()
@@ -83,29 +111,35 @@ impl McpConnection {
 
         let default_tags = vec![ToolTag::Network, ToolTag::Custom("mcp".into())];
 
-        let wrappers = tools
+        let discovered = tools
             .into_iter()
             .map(|t| {
                 let name_at_server = t.name.to_string();
                 let name_for_engine = naming::compose(&self.server_label, &name_at_server);
+                let annotations = t.annotations.unwrap_or_default();
                 let definition = ToolDefinition::new(
                     &name_for_engine,
                     &t.description.map(|d| d.to_string()).unwrap_or_default(),
                     serde_json::Value::Object((*t.input_schema).clone()),
                     default_tags.clone(),
                 );
-                Arc::new(McpTool {
-                    client: self.inner.clone(),
-                    progress: self.progress.clone(),
-                    name_for_engine,
-                    name_at_server,
-                    definition,
-                    backgroundable: self.backgroundable,
-                }) as Arc<dyn ToolDyn>
+                DiscoveredTool {
+                    name: name_at_server.clone(),
+                    title: t.title.or(annotations.title),
+                    read_only_hint: annotations.read_only_hint,
+                    tool: Arc::new(McpTool {
+                        client: self.inner.clone(),
+                        progress: self.progress.clone(),
+                        name_for_engine,
+                        name_at_server,
+                        definition,
+                        backgroundable: self.backgroundable,
+                    }),
+                }
             })
             .collect();
 
-        Ok(wrappers)
+        Ok(discovered)
     }
 }
 
@@ -224,18 +258,16 @@ mod tests {
         );
     }
 
-    /// Lists one tool and serves nothing else.
-    struct OneToolServer;
+    /// Lists the tools it is given and serves nothing else.
+    struct ListingServer(Vec<rmcp::model::Tool>);
 
-    impl rmcp::ServerHandler for OneToolServer {
+    impl rmcp::ServerHandler for ListingServer {
         async fn list_tools(
             &self,
             _request: Option<rmcp::model::PaginatedRequestParams>,
             _context: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-            Ok(rmcp::model::ListToolsResult::with_all_items(vec![
-                rmcp::model::Tool::new("work", "does work", Arc::new(Default::default())),
-            ]))
+            Ok(rmcp::model::ListToolsResult::with_all_items(self.0.clone()))
         }
 
         fn get_info(&self) -> rmcp::model::ServerConfig {
@@ -247,14 +279,21 @@ mod tests {
         }
     }
 
-    /// A connection to an in-process [`OneToolServer`], built the way
-    /// `connect` builds one.
-    async fn connect_in_process(builder: McpConnectionBuilder) -> McpConnection {
+    fn server_tool(name: &'static str) -> rmcp::model::Tool {
+        rmcp::model::Tool::new(name, "does work", Arc::new(Default::default()))
+    }
+
+    /// A connection to an in-process [`ListingServer`] with `tools`,
+    /// built the way `connect` builds one.
+    async fn connect_in_process(
+        builder: McpConnectionBuilder,
+        tools: Vec<rmcp::model::Tool>,
+    ) -> McpConnection {
         use rmcp::ServiceExt;
 
         let (client_io, server_io) = tokio::io::duplex(4096);
         tokio::spawn(async move {
-            let running = OneToolServer
+            let running = ListingServer(tools)
                 .serve(server_io)
                 .await
                 .expect("server handshake");
@@ -272,14 +311,113 @@ mod tests {
     #[tokio::test]
     async fn listed_tools_carry_the_connection_backgroundable_flag() {
         for backgroundable in [false, true] {
-            let connection =
-                connect_in_process(McpConnection::builder("test").backgroundable(backgroundable))
-                    .await;
+            let connection = connect_in_process(
+                McpConnection::builder("test").backgroundable(backgroundable),
+                vec![server_tool("work")],
+            )
+            .await;
             let tools = connection.list_tools().await.expect("list tools");
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].name(), "mcp__test__work");
             assert_eq!(tools[0].backgroundable(), backgroundable);
         }
+    }
+
+    async fn discover(tools: Vec<rmcp::model::Tool>) -> Vec<DiscoveredTool> {
+        connect_in_process(McpConnection::builder("test"), tools)
+            .await
+            .discover_tools()
+            .await
+            .expect("discover tools")
+    }
+
+    #[tokio::test]
+    async fn discovered_tools_carry_the_read_only_hint_the_server_sent() {
+        use rmcp::model::ToolAnnotations;
+
+        let found = discover(vec![
+            server_tool("reads").annotate(ToolAnnotations::new().read_only(true)),
+            server_tool("writes").annotate(ToolAnnotations::new().read_only(false)),
+            server_tool("bare"),
+            server_tool("silent").annotate(ToolAnnotations::new().destructive(false)),
+        ])
+        .await;
+
+        let hints: Vec<_> = found
+            .iter()
+            .map(|d| (d.name.as_str(), d.read_only_hint))
+            .collect();
+        assert_eq!(
+            hints,
+            [
+                ("reads", Some(true)),
+                ("writes", Some(false)),
+                ("bare", None),
+                ("silent", None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_title_prefers_the_tool_over_its_annotations() {
+        use rmcp::model::ToolAnnotations;
+
+        let annotated = ToolAnnotations::with_title("From annotations");
+        let found = discover(vec![
+            server_tool("own").with_title("From tool"),
+            server_tool("annotated").annotate(annotated.clone()),
+            server_tool("both")
+                .with_title("From tool")
+                .annotate(annotated.clone()),
+            server_tool("neither"),
+            server_tool("empty").with_title("").annotate(annotated),
+        ])
+        .await;
+
+        let titles: Vec<_> = found
+            .iter()
+            .map(|d| (d.name.as_str(), d.title.as_deref()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("own", Some("From tool")),
+                ("annotated", Some("From annotations")),
+                ("both", Some("From tool")),
+                ("neither", None),
+                ("empty", Some("")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_name_is_the_servers_and_the_wrapper_has_the_engines() {
+        let found = discover(vec![server_tool("files.read text")]).await;
+
+        assert_eq!(found[0].name, "files.read text");
+        assert_eq!(found[0].tool.name(), "mcp__test__files_read_text");
+    }
+
+    #[tokio::test]
+    async fn list_tools_returns_the_discovered_tools_in_the_same_order() {
+        let connection = connect_in_process(
+            McpConnection::builder("test"),
+            vec![
+                server_tool("zeta"),
+                server_tool("alpha"),
+                server_tool("mid"),
+            ],
+        )
+        .await;
+
+        let discovered = connection.discover_tools().await.expect("discover tools");
+        let listed = connection.list_tools().await.expect("list tools");
+
+        let expected = ["mcp__test__zeta", "mcp__test__alpha", "mcp__test__mid"];
+        let discovered: Vec<_> = discovered.iter().map(|d| d.tool.name()).collect();
+        let listed: Vec<_> = listed.iter().map(|t| t.name()).collect();
+        assert_eq!(discovered, expected);
+        assert_eq!(listed, expected);
     }
 
     #[tokio::test]
