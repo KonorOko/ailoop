@@ -255,7 +255,6 @@ async fn compacts_between_iterations_when_enabled() {
             ..
         } => {
             assert_eq!(compacted_run_id, &run_id);
-            // 4 prior + kickoff + tool_use + tool_result → kickoff + pair.
             assert_eq!((*before_count, *after_count), (7, 3));
             assert_eq!(*strategy, "truncate");
         }
@@ -1105,9 +1104,6 @@ async fn resume_does_not_run_the_pre_run_compaction() {
         gate: gate.clone(),
         inner: ScriptedModel::with_turns([summary_turn()]),
     };
-    // The seeded turns and the kickoff fit in the budget; the suspended
-    // call's arguments put the history over it, with a prefix a
-    // compaction would have to summarize.
     let suspending_turn: ScriptedTurn = Ok(vec![
         Ok(StreamChunk::ToolCallStarted {
             call_id: "t1".into(),
@@ -1140,7 +1136,11 @@ async fn resume_does_not_run_the_pre_run_compaction() {
 
     let outcome = chat.run("go").await.unwrap();
     assert!(matches!(outcome.finish_reason, FinishReason::Suspended));
-    assert_eq!(gate.requests(), 0, "the kickoff fit in the budget");
+    assert_eq!(
+        gate.requests(),
+        0,
+        "the seeded turns and the kickoff fit in the budget"
+    );
 
     let outcome = tokio::time::timeout(
         STUCK,
@@ -1151,5 +1151,9 @@ async fn resume_does_not_run_the_pre_run_compaction() {
     .unwrap();
 
     assert!(matches!(outcome.finish_reason, FinishReason::EndTurn));
-    assert_eq!(gate.requests(), 0, "resume does not compact");
+    assert_eq!(
+        gate.requests(),
+        0,
+        "resume does not compact, though the call's args put the history over budget"
+    );
 }

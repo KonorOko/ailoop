@@ -193,9 +193,6 @@ async fn no_timeout_or_cancellation_leaves_run_unaffected() {
 
 #[tokio::test]
 async fn cancellation_wins_over_timeout_when_both_configured() {
-    // Both fire essentially simultaneously, so the abort future's
-    // `biased` ordering is what determines the winner. Cancel must win
-    // so callers can rely on `AbortReason::Cancelled`.
     let token = CancellationToken::new();
     token.cancel();
 
@@ -222,10 +219,6 @@ async fn cancellation_wins_over_timeout_when_both_configured() {
 async fn abort_during_tool_loop_preserves_prior_tool_results() {
     use ailoop_core::{AssistantBlock, UserBlock};
 
-    // Two-tool turn: the first tool runs to completion and pushes its
-    // result to `tools_result`; the second tool fires the cancellation
-    // and then hangs. The engine must persist the first tool's result
-    // in `RunFinished.new_messages` so history is consistent on resume.
     let turn = vec![
         StreamChunk::ToolCallStarted {
             call_id: "toolu_a".into(),
@@ -490,9 +483,7 @@ async fn tool_context_cancellation_mirrors_run_config() {
         .expect("run_chat should start");
     let _: Vec<_> = stream.collect().await;
 
-    // The tool future is dropped by `race_abort` the moment the token
-    // fires; the spawned watcher lives in the runtime independently
-    // and needs a moment to set the flag.
+    // The spawned watcher outlives the tool future and needs a moment to run.
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(
         observed.load(Ordering::SeqCst),

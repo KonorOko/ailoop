@@ -253,7 +253,6 @@ async fn max_iterations_produces_max_iterations_and_keeps_partial_work() {
     assert_eq!(tool_calls, 2, "one tool call per completed iteration");
     assert_eq!(tool_results, 2, "every tool_use keeps its tool_result");
 
-    // Kickoff + the run's new messages land in history.
     assert_eq!(
         chat.messages().len(),
         1 + outcome.new_messages.len(),

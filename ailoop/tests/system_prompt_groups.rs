@@ -49,6 +49,19 @@ impl CapturingModel {
             .map(|sp| sp.as_text())
             .unwrap_or_default()
     }
+
+    fn last_tool_names(&self) -> Vec<String> {
+        self.last_request
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("CapturingModel: chat_stream was never called")
+            .tools
+            .iter()
+            .flatten()
+            .map(|tool| tool.name.clone())
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -208,8 +221,6 @@ async fn group_guide_absent_when_no_member_active() {
             ["excel_create", "excel_read", "excel_edit", "excel_find"],
             guide.path(),
         )
-        // Activate something outside the group so the active set is
-        // non-empty but the intersection with the group is.
         .initial_active_tools(["web_search"])
         .build()
         .expect("build");
@@ -221,6 +232,11 @@ async fn group_guide_absent_when_no_member_active() {
         occurrences(&prompt, EXCEL_GUIDE),
         0,
         "guide must not appear when no member of its group is active"
+    );
+    assert_eq!(
+        probe.last_tool_names(),
+        ["web_search"],
+        "a tool outside the group is active, so the active set is not empty"
     );
 }
 
@@ -239,13 +255,9 @@ async fn render_order_follows_group_registration_order() {
     let probe = model.clone();
 
     let mut chat = Conversation::builder(model)
-        // Register the excel tools first → they appear first in
-        // `req.tools` (ToolRegistry iterates in insertion order).
         .tool(ExcelCreate)
         .tool(ExcelRead)
         .tool(SendEmail)
-        // Register the EMAIL group before the EXCEL group → email
-        // section should render first.
         .tools_with_prompt_file(["send_email"], email_guide.path())
         .tools_with_prompt_file(["excel_create", "excel_read"], excel_guide.path())
         .build()
@@ -263,6 +275,11 @@ async fn render_order_follows_group_registration_order() {
     assert!(
         email_pos < excel_pos,
         "group registration order must drive section order: email registered first → email section first. prompt: {prompt:?}"
+    );
+    assert_eq!(
+        probe.last_tool_names(),
+        ["excel_create", "excel_read", "send_email"],
+        "the request lists excel first, so it cannot be what orders the sections"
     );
     assert_eq!(occurrences(&prompt, EMAIL_GUIDE), 1);
     assert_eq!(occurrences(&prompt, EXCEL_GUIDE), 1);
@@ -331,11 +348,12 @@ async fn legacy_single_tool_and_group_coexist() {
         1,
         "group guide must appear exactly once"
     );
-    // Registration order: solo group first, then excel group → that
-    // should be the order in the rendered prompt.
     let solo_pos = prompt.find(SOLO_GUIDE).unwrap();
     let excel_pos = prompt.find(EXCEL_GUIDE).unwrap();
-    assert!(solo_pos < excel_pos);
+    assert!(
+        solo_pos < excel_pos,
+        "sections follow registration order: the solo tool before the group"
+    );
 }
 
 /// No-regression: the legacy 1:1 `tool_with_prompt_file` must still
@@ -350,8 +368,6 @@ async fn legacy_tool_with_prompt_file_gates_on_active_tool() {
     let mut chat = Conversation::builder(model)
         .tool_with_prompt_file(WebSearch, solo_guide.path())
         .tool(SendEmail)
-        // Activate only the unrelated tool so `web_search` is in the
-        // catalog but not in `req.tools` for this turn.
         .initial_active_tools(["send_email"])
         .build()
         .expect("build");
@@ -363,6 +379,11 @@ async fn legacy_tool_with_prompt_file_gates_on_active_tool() {
         occurrences(&prompt, SOLO_GUIDE),
         0,
         "legacy single-tool guide must NOT appear when its tool is inactive"
+    );
+    assert_eq!(
+        probe.last_tool_names(),
+        ["send_email"],
+        "`web_search` is registered but not offered in this turn"
     );
 }
 

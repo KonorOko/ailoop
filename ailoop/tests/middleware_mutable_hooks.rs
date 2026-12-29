@@ -94,11 +94,9 @@ async fn on_chunk_mut_mutation_visible_to_subsequent_on_chunk() {
         .filter_map(|c| c.ok())
         .collect();
 
-    // Observer captured the mutated values.
     let seen = observer.seen.lock().unwrap().clone();
     assert_eq!(seen, vec!["HELLO".to_string(), " WORLD".to_string()]);
 
-    // Stream consumer also sees mutated values.
     let yielded: Vec<String> = chunks
         .iter()
         .filter_map(|c| match c {
@@ -152,7 +150,6 @@ async fn all_chunk_muts_run_before_any_observer() {
     let _: Vec<_> = stream.collect().await;
 
     let seen = observer.seen.lock().unwrap().clone();
-    // Both prefixes applied in registration order before the observer ran.
     assert_eq!(seen, vec!["b:a:x".to_string()]);
 }
 
@@ -172,8 +169,6 @@ impl ToolDyn for EchoArgs {
         )
     }
     async fn call(&self, args: Value, _ctx: &ToolContext) -> ToolResultContent {
-        // Echo what the tool actually received so tests can assert
-        // that `_mut` mutations propagate through to the tool.
         ToolResultContent::text(args.to_string())
     }
 }
@@ -259,7 +254,6 @@ async fn on_before_tool_call_mut_mutation_visible_to_tool_and_observer() {
         .filter_map(|c| c.ok())
         .collect();
 
-    // (a) Observer saw the mutated args.
     let seen = observer
         .seen
         .lock()
@@ -268,7 +262,6 @@ async fn on_before_tool_call_mut_mutation_visible_to_tool_and_observer() {
         .expect("args observed");
     assert_eq!(seen, json!({"secret": "abc", "redacted": true}));
 
-    // (b) Tool received the mutated args (echoed back into ToolResult).
     let tool_result_text = chunks
         .iter()
         .find_map(|c| match c {
@@ -365,7 +358,6 @@ async fn on_after_tool_call_mut_mutation_visible_to_observer_and_history() {
         .filter_map(|c| c.ok())
         .collect();
 
-    // Observer saw the mutated result.
     let seen = observer.seen.lock().unwrap().clone().expect("observed");
     let seen_text = seen.as_text().expect("text body");
     assert!(
@@ -373,7 +365,6 @@ async fn on_after_tool_call_mut_mutation_visible_to_observer_and_history() {
         "expected mutated result, got {seen_text:?}"
     );
 
-    // The emitted `ToolResult` chunk reflects the mutation.
     let yielded = chunks
         .iter()
         .find_map(|c| match c {

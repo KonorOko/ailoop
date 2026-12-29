@@ -394,7 +394,6 @@ async fn cancel_during_before_hooks_skips_the_tool_but_pairs_hooks() {
 #[tokio::test]
 async fn cancel_tool_is_false_outside_the_step_in_flight() {
     let control = RunControl::new();
-    // `second` tries to cancel `t1`, which already has its result.
     struct CancelFinished(RunControl, Mutex<Option<bool>>);
     #[async_trait::async_trait]
     impl ToolDyn for CancelFinished {
@@ -420,7 +419,11 @@ async fn cancel_tool_is_false_outside_the_step_in_flight() {
     ]);
     let chunks = collect(&model, &registry, config(&control, vec![])).await;
 
-    assert_eq!(*probe.1.lock().unwrap(), Some(false));
+    assert_eq!(
+        *probe.1.lock().unwrap(),
+        Some(false),
+        "`t1` already has its result and `unknown` does not exist"
+    );
     assert!(matches!(finish_reason(&chunks), FinishReason::EndTurn));
     assert!(!control.cancel_tool("t2"), "the run is over");
 }

@@ -147,9 +147,6 @@ async fn approval_callback_decision_is_returned() {
 
 #[test]
 fn builder_with_approval_compiles_and_builds() {
-    // Smoke test: the builder methods compose with tool registration and
-    // produce a working Conversation. Wiring correctness is verified in
-    // the conversation.rs unit tests with private-field access.
     let _chat = Conversation::builder(MockModel)
         .tool(ListDir)
         .tool(DeleteFile)

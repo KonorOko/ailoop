@@ -57,13 +57,16 @@ fn engine_errors_without_a_model_error_have_no_kind() {
     let err: EngineError<ScriptedError> = EngineError::Suspended;
     assert_eq!(err.provider_kind(), None);
 
-    // The summarizer's kind stays on the compaction error.
     let compaction = CompactionError::summarization_failed_from(ScriptedError::of(
         ProviderErrorKind::RateLimited,
         None,
     ));
     let err: EngineError<ScriptedError> = EngineError::Context(compaction);
-    assert_eq!(err.provider_kind(), None);
+    assert_eq!(
+        err.provider_kind(),
+        None,
+        "the summarizer's kind stays on the compaction error"
+    );
     let EngineError::Context(compaction) = &err else {
         unreachable!()
     };

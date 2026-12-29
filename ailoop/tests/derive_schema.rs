@@ -115,8 +115,6 @@ fn c_style_enum_renders_as_string_enum_via_derive() {
 
 #[test]
 fn explicit_required_subset_wins_over_inference() {
-    // Inference would mark `name` required; the explicit list does the
-    // same here, so the override should match.
     let def = ExplicitRequired.definition();
     let required = def.input_schema["required"].as_array().unwrap();
     let names: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
@@ -125,7 +123,6 @@ fn explicit_required_subset_wins_over_inference() {
 
 #[test]
 fn explicit_required_can_force_optional_to_required() {
-    // The user can override inference to require an `Option<T>` parameter.
     let def = ExplicitRequiredOverridesInference.definition();
     let required = def.input_schema["required"].as_array().unwrap();
     let names: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
@@ -134,16 +131,15 @@ fn explicit_required_can_force_optional_to_required() {
 
 #[test]
 fn explicit_empty_required_overrides_inference() {
-    // Even when inference would mark `name` as required, an explicit empty
-    // `required()` wins and the array stays empty.
     let def = ExplicitEmptyRequired.definition();
-    assert!(def.input_schema["required"].as_array().unwrap().is_empty());
+    assert!(
+        def.input_schema["required"].as_array().unwrap().is_empty(),
+        "inference would require `name`, so the empty `required()` must win"
+    );
 }
 
 #[test]
 fn tojsontype_blanket_impls_compose() {
-    // The trait impls in ailoop-tools should compose for nested generic
-    // shapes, which is what a manual `impl ToolJsonType` would lean on.
     assert_eq!(
         <Vec<Color>>::json_type(),
         json!({
