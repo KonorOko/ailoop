@@ -175,7 +175,6 @@ mod tests {
             ],
         };
         assert_eq!(t.count_message(&msg), 0);
-        assert_eq!(t.count_message(&msg), 0);
 
         let result = crate::ToolResultContent::image(Source::Url {
             url: "https://example.com/y.png".into(),
