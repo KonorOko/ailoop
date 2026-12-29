@@ -167,8 +167,6 @@ impl Default for AntiLoop {
 
 impl AntiLoop {
     fn inner(&self) -> MutexGuard<'_, Inner> {
-        // Poisoning only means another thread panicked mid-update; the
-        // map itself is still consistent.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -205,12 +203,8 @@ impl ChatMiddleware for AntiLoop {
                 state.text_buffer.clear();
             }
             StreamChunk::TextDelta { delta } => {
-                // `TextDelta` does not carry a `RunId`. Append to the
-                // run whose step is currently in flight, tracked by
-                // `active_text_run`. A single `AntiLoop` shared across
-                // concurrent conversations may cross-attribute text
-                // here — wire one instance per `Conversation` when
-                // concurrent runs matter.
+                // `TextDelta` carries no `RunId`: runs sharing one `AntiLoop`
+                // concurrently can cross-attribute text.
                 let mut guard = self.inner();
                 if let Some(run_id) = guard.active_text_run.clone()
                     && let Some(state) = guard.runs.get_mut(&run_id)
@@ -227,9 +221,6 @@ impl ChatMiddleware for AntiLoop {
         let mut guard = self.inner();
         let state = guard.runs.entry(call.run_id.clone()).or_default();
 
-        // First tool call of this step closes out the assistant's text
-        // turn and updates the text streak. Subsequent tool calls in
-        // the same step skip this work.
         if state.last_step_processed.as_ref() != Some(&call.step_id) {
             state.last_step_processed = Some(call.step_id.clone());
             let current_text = std::mem::take(&mut state.text_buffer);
@@ -313,5 +304,72 @@ impl ChatMiddleware for AntiLoop {
 
     fn on_run_dropped(&self, run_id: &RunId) {
         self.forget(run_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt as _;
+    use std::panic::AssertUnwindSafe;
+
+    fn terminates(decision: ToolDecision) -> bool {
+        matches!(decision, ToolDecision::Terminate { .. })
+    }
+
+    #[tokio::test]
+    async fn several_calls_in_a_step_count_its_text_once() {
+        let mw = AntiLoop::new().with_max_repeated_tool_calls(0);
+        let run_id = RunId::new();
+        let mut terminated = Vec::new();
+        for iteration in 0..3 {
+            let step_id = StepId::new();
+            mw.on_chunk(&StreamChunk::step_started(
+                run_id.clone(),
+                step_id.clone(),
+                iteration,
+            ))
+            .await;
+            mw.on_chunk(&StreamChunk::TextDelta {
+                delta: "checking".into(),
+            })
+            .await;
+            for call_id in ["toolu_a", "toolu_b"] {
+                let call = ToolCallInfo::new(run_id.clone(), step_id.clone(), call_id, "t");
+                terminated.push(terminates(
+                    mw.on_before_tool_call(&call, &Value::Null).await,
+                ));
+            }
+        }
+
+        assert_eq!(terminated, [false, false, false, false, true, true]);
+    }
+
+    #[tokio::test]
+    async fn an_identity_that_panicked_leaves_the_detector_working() {
+        let mw = AntiLoop::new().with_tool_call_identity(|name, _| {
+            assert_ne!(name, "boom", "identity panics");
+            name.to_string()
+        });
+        let call = |run_id: &RunId, name: &str| {
+            ToolCallInfo::new(run_id.clone(), StepId::new(), "toolu_test", name)
+        };
+        let broken = call(&RunId::new(), "boom");
+        let panicked = AssertUnwindSafe(mw.on_before_tool_call(&broken, &Value::Null))
+            .catch_unwind()
+            .await;
+        assert!(panicked.is_err());
+        assert!(mw.inner.is_poisoned());
+
+        let run_id = RunId::new();
+        let mut terminated = Vec::new();
+        for _ in 0..3 {
+            let call = call(&run_id, "t");
+            terminated.push(terminates(
+                mw.on_before_tool_call(&call, &Value::Null).await,
+            ));
+        }
+
+        assert_eq!(terminated, [false, false, true]);
     }
 }

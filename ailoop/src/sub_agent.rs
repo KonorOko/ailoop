@@ -292,8 +292,6 @@ struct WrapUpState {
 }
 
 fn lock_state(state: &StdMutex<WrapUpState>) -> MutexGuard<'_, WrapUpState> {
-    // Poisoning only means another thread panicked mid-update; the
-    // state itself is still consistent.
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -643,10 +641,6 @@ where
         };
 
         let mut options = RunOptions::new().cancellation(ctx.cancellation().child_token());
-        // The child's engine forwards every token it spends (its own
-        // turns and its nested sub-agents) into our sink as it happens,
-        // so the parent's total includes it even on aborts. Reporting
-        // `outcome.usage` again here would double count.
         options.usage_parent = Some(ctx.usage_sink().clone());
         if let Some(timeout) = self.config.timeout {
             options = options.timeout(timeout);
@@ -669,9 +663,6 @@ where
 
         let mut conv = self.conversation.lock().await;
         let run_result = if attachment_blocks.is_empty() {
-            // Text-only fast path: preserve the bit-for-bit shape the
-            // wrapper has always produced (single `UserBlock::Text`),
-            // so existing snapshots and tests stay green.
             conv.run_with_options(prompt, options).await
         } else {
             let mut blocks: Vec<UserBlock> = Vec::with_capacity(attachment_blocks.len() + 1);
@@ -689,9 +680,6 @@ where
             Ok(outcome) => {
                 let text = outcome.final_text.unwrap_or_default();
                 match (outcome.finish_reason, wrapped_up) {
-                    // A child cannot wait for a decision the parent's
-                    // caller never sees: close the step so the child
-                    // stays usable, and report it to the parent.
                     (FinishReason::Suspended, _) => {
                         let error = match conv.abandon_suspension(SUB_AGENT_DEFER) {
                             Ok(_) => format!("sub-agent error: {SUB_AGENT_DEFER}"),
@@ -752,6 +740,40 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_poisoned_wrap_up_state_is_still_readable() {
+        let state = StdMutex::new(WrapUpState {
+            iteration: 3,
+            ..WrapUpState::default()
+        });
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(state.is_poisoned());
+
+        assert_eq!(lock_state(&state).iteration, 3);
+    }
+
+    #[tokio::test]
+    async fn sub_agent_without_attachments_sends_a_single_text_block() {
+        for prompt in ["hi", ""] {
+            let (model, requests) = Recording::new(vec![one_text_turn("ok")]);
+            let conv = Conversation::builder(model).build().expect("build");
+            let tool = SubAgentTool::new("delegate", "delegate", conv);
+
+            tool.call(json!({"prompt": prompt}), &ToolContext::detached())
+                .await;
+
+            assert_eq!(
+                requests.lock().unwrap()[0].messages,
+                vec![Message::user_with_blocks(vec![UserBlock::text(prompt)])],
+                "prompt {prompt:?}"
+            );
+        }
+    }
+
     /// The supervisor sees the sub-agent's final text as the tool result.
     #[tokio::test]
     async fn sub_agent_tool_returns_final_text() {
@@ -803,7 +825,6 @@ mod tests {
         let captures = captures.lock().unwrap();
         assert_eq!(captures.len(), 2, "expected one capture per turn");
 
-        // First request: only the first user prompt.
         let user_texts_turn1: Vec<String> = captures[0]
             .iter()
             .filter_map(|m| match m {
@@ -822,8 +843,6 @@ mod tests {
             .collect();
         assert_eq!(user_texts_turn1, vec!["P1".to_string()]);
 
-        // Second request: P1, assistant reply "first", P2 — proves the
-        // sub-agent kept its history across tool invocations.
         assert_eq!(
             captures[1].len(),
             3,
@@ -895,8 +914,6 @@ mod tests {
             parent_token.clone(),
         );
 
-        // Pre-cancel before calling — the run aborts at the first await
-        // boundary, before the model emits anything.
         parent_token.cancel();
 
         let result = tool.call(json!({"prompt": "stop me"}), &ctx).await;
@@ -921,8 +938,6 @@ mod tests {
     /// [`AbortReason::MaxIterations`]: ailoop_core::AbortReason::MaxIterations
     #[tokio::test]
     async fn sub_agent_config_max_iterations_caps_child() {
-        // Child builder leaves max_iterations at the engine default
-        // (10); the per-call cap of 0 must still win.
         let model = ScriptedModel::new([one_text_turn("never reached")]);
         let conv = Conversation::builder(model).build().expect("build");
         let tool = SubAgentTool::with_config(
@@ -950,9 +965,6 @@ mod tests {
     /// losing it behind an error.
     #[tokio::test]
     async fn sub_agent_max_iterations_preserves_partial_text() {
-        // The tool is not registered: the engine answers with an
-        // in-band "not found" result and keeps looping, which is all
-        // this test needs to reach the cap.
         let tool_turn = vec![
             StreamChunk::TextDelta {
                 delta: "found two candidates so far".into(),
@@ -1160,7 +1172,6 @@ mod tests {
             .call(json!({"prompt": "anything"}), &ToolContext::detached())
             .await;
 
-        // RunConfig defaults — see `ailoop-core/src/config.rs`.
         assert_eq!(*max_iterations.lock().unwrap(), Some(25));
         assert_eq!(*max_tokens.lock().unwrap(), Some(4096));
         assert_eq!(
@@ -1408,8 +1419,6 @@ mod tests {
         );
         assert!(matches!(blocks[0], UserBlock::Image { .. }));
     }
-
-    // ---- WrapUp (graceful cutoff) ----
 
     /// `ScriptedModel` wrapper that records every request and can hold
     /// a given turn back for a while before answering.

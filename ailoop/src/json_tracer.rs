@@ -261,11 +261,7 @@ impl ChatMiddleware for JsonTracer {
                 p.insert("name".into(), json!(name));
                 self.emit("tool_call_started", p).await;
             }
-            StreamChunk::ToolCallArgsDelta { .. } => {
-                // Suppressed for parity with TracingMiddleware: the
-                // accumulated args land on `ToolCallFinished` and per-delta
-                // entries would dominate the log.
-            }
+            StreamChunk::ToolCallArgsDelta { .. } => {}
             StreamChunk::ToolCallFinished {
                 call_id: id,
                 name,
@@ -445,9 +441,6 @@ impl ChatMiddleware for JsonTracer {
                 p.insert("cancelled".into(), json!(cancelled));
                 self.emit("background_tool_finished", p).await;
             }
-            // RunStarted / RunFinished have dedicated hooks with richer
-            // context (config, messages, usage) — log there, not here.
-            // Wildcard covers the `#[non_exhaustive]` future variants.
             StreamChunk::RunStarted { .. } | StreamChunk::RunFinished { .. } => {}
             _ => {}
         }
@@ -528,8 +521,6 @@ mod tests {
     }
 
     fn close_and_read(tracer: JsonTracer, path: PathBuf) -> Vec<Value> {
-        // Drop the tracer to release the file handle (and let the OS
-        // flush the page cache for the read below).
         drop(tracer);
         read_lines(&path)
     }
@@ -613,10 +604,6 @@ mod tests {
     #[tokio::test]
     async fn new_returns_err_when_path_unopenable() {
         let dir = tempdir().unwrap();
-        // Pointing at a path whose parent is a regular file (not a
-        // directory) is guaranteed to fail at open without ever needing
-        // to write a byte. Cheaper than a read-only filesystem and works
-        // identically across CI hosts.
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, b"x").unwrap();
         let bad = blocker.join("trace.ndjson");
@@ -763,8 +750,6 @@ mod tests {
             .expect("run_chat should start");
         let _: Vec<_> = stream.collect().await;
 
-        // Drop the only remaining strong ref so the file is closed
-        // before we read.
         drop(tracer);
 
         let lines = read_lines(&path);
@@ -878,9 +863,6 @@ mod tests {
         let tracer: Arc<JsonTracer> =
             Arc::new(JsonTracer::new(&path).expect("open should succeed"));
 
-        // Each task pumps a stream of synthetic events through the
-        // shared tracer; the Mutex<File> guarantees that even when they
-        // race, no two write_all calls interleave bytes.
         let make_task = |t: Arc<JsonTracer>, label: usize| async move {
             let run_id = RunId::new();
             let step_id = StepId::new();
@@ -907,8 +889,6 @@ mod tests {
 
         let lines = read_lines(&path);
         assert_eq!(lines.len(), 3 * 50 * 2);
-        // Every line must still parse as a complete JSON object —
-        // interleaving would corrupt that.
         for line in &lines {
             assert!(
                 line.is_object(),
@@ -945,6 +925,53 @@ mod tests {
                 "abort_kind": "cancelled",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn tool_call_args_deltas_write_no_line() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trace.ndjson");
+        let tracer = JsonTracer::verbose(&path).unwrap();
+        tracer
+            .on_chunk(&StreamChunk::ToolCallArgsDelta {
+                call_id: "toolu_1".into(),
+                delta: "{\"q\":".into(),
+            })
+            .await;
+        tracer
+            .on_chunk(&StreamChunk::ToolCallFinished {
+                call_id: "toolu_1".into(),
+                name: "echo".into(),
+                args: json!({"q": 1}),
+            })
+            .await;
+
+        let lines = close_and_read(tracer, path);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["kind"], json!("tool_call_finished"));
+        assert_eq!(lines[0]["args"], json!({"q": 1}));
+    }
+
+    #[tokio::test]
+    async fn run_started_and_run_finished_chunks_write_no_line() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trace.ndjson");
+        let tracer = JsonTracer::new(&path).unwrap();
+        let run_id = RunId::new();
+        tracer
+            .on_chunk(&StreamChunk::run_started(run_id.clone()))
+            .await;
+        tracer
+            .on_chunk(&StreamChunk::run_finished(
+                run_id,
+                FinishReason::EndTurn,
+                Usage::default(),
+                Vec::new(),
+            ))
+            .await;
+
+        let lines = close_and_read(tracer, path);
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     /// `inbound_delivered` carries the count by default and the ids
