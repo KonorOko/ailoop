@@ -1578,9 +1578,6 @@ fn run_engine<'a, M: CompletionModel>(
                 }
                 _ => false,
             };
-            // Deferred calls of the step, by id: the arguments their gate
-            // saw and the reason it gave. Once a batch defers a call, the
-            // step stops after that batch and the run suspends.
             let mut deferred: HashMap<String, (Value, String)> = HashMap::new();
             let mut tools_result = Vec::new();
             let mut pending = tool_calls.into_iter().peekable();
@@ -1596,15 +1593,9 @@ fn run_engine<'a, M: CompletionModel>(
                 }
                 batch.insert(0, first);
 
-                // Phase 1: gates, in the model's order.
                 let mut slots: Vec<Slot> = Vec::with_capacity(batch.len());
                 let mut gating = batch.into_iter();
                 while let Some(call) = gating.next() {
-                    // Only tools in the run's active set can run. A name the
-                    // model was never shown (deferred, or not registered at
-                    // all) gets the same "not found" reply either way. The
-                    // set is read at dispatch time, not when the model was
-                    // prompted.
                     let call = match call {
                         PendingCall::Run { id, name, .. }
                             if !active_snapshot
@@ -1615,8 +1606,6 @@ fn run_engine<'a, M: CompletionModel>(
                             let content = unavailable_tool(&name, &ToolActivation::new(catalog.clone(), active_snapshot.clone()));
                             PendingCall::Rejected { id, content }
                         }
-                        // Cancelled through `RunControl::cancel_tool` before
-                        // its turn came: like a rejection, no hook fires.
                         PendingCall::Run { id, name, .. }
                             if call_tokens.get(&id).is_some_and(|token| stopped_by_cancel_tool(token, &tool_cancellation)) =>
                         {
@@ -1625,10 +1614,12 @@ fn run_engine<'a, M: CompletionModel>(
                         }
                         call => call,
                     };
+                    debug_assert!(
+                        !matches!(call, PendingCall::Hooked { .. }),
+                        "only a step the run leaves builds a Hooked call"
+                    );
                     let (id, name, mut args) = match call {
                         PendingCall::Run { id, name, args } => (id, name, args),
-                        // Nothing runs, so no tool hook fires: the synthesized
-                        // error only goes out as a ToolResult chunk.
                         PendingCall::Rejected { id, content }
                         | PendingCall::Backgrounded { id, content } => {
                             slots.push(Slot::Answered { id, content, emit: true, cancelled: false });
@@ -1638,19 +1629,14 @@ fn run_engine<'a, M: CompletionModel>(
                             slots.push(Slot::Answered { id, content, emit: true, cancelled: true });
                             continue;
                         }
-                        // Only an aborted step builds one, never a turn.
                         PendingCall::Hooked { call, content, cancelled, .. } => {
                             slots.push(Slot::Answered { id: call.call_id, content, emit: true, cancelled });
                             continue;
                         }
-                        // Answered in the suspended run: its chunk was
-                        // emitted there or never is, so not again.
                         PendingCall::Answered { id, content } => {
                             slots.push(Slot::Answered { id, content, emit: false, cancelled: false });
                             continue;
                         }
-                        // Decided on resume: its gates ran in the suspended
-                        // run, so they do not run again.
                         PendingCall::Decided { id, name, args, decision } => {
                             let token = call_tokens
                                 .get(&id)
@@ -1660,7 +1646,6 @@ fn run_engine<'a, M: CompletionModel>(
                             let cancelled = matches!(decision, ResumeDecision::Approve) && stopped_by_cancel_tool(&token, &tool_cancellation);
                             let raw = matches!(decision, ResumeDecision::Answer { .. });
                             let content = match decision {
-                                // Nothing to run, so a cancelled token changes nothing.
                                 ResumeDecision::Answer { content } => Some(content),
                                 ResumeDecision::Approve if cancelled => Some(guard.stopped.result(&name, &EngineStop::CancelledBeforeRun)),
                                 ResumeDecision::Approve => None,
@@ -1677,10 +1662,6 @@ fn run_engine<'a, M: CompletionModel>(
                         .unwrap_or_else(|| tool_cancellation.child_token());
                     let call = ToolCallInfo::new(run_id.clone(), step_id.clone(), id.clone(), name.clone());
 
-                    // Input-transform phase: every `_mut` runs before any
-                    // gating decision so a sanitizer can rewrite args before
-                    // an `ApprovalMiddleware` sees them. Mutated `args` flow
-                    // through to the tool invocation below.
                     let mut abort_reason = None;
                     for mw in &config.middlewares {
                         if let Err(reason) = race_abort(
@@ -1700,15 +1681,12 @@ fn run_engine<'a, M: CompletionModel>(
                     };
                     let cancelled = matches!(decision, Ok(ToolDecision::Continue)) && stopped_by_cancel_tool(&token, &tool_cancellation);
                     let content = match decision {
-                        // Cancelled while its `before` hooks ran: the tool is
-                        // not invoked, but the `after` hooks still pair up.
                         Ok(ToolDecision::Continue) if cancelled => Some(guard.stopped.result(&name, &EngineStop::CancelledBeforeRun)),
                         Ok(ToolDecision::Continue) => None,
                         Ok(ToolDecision::Skip {reason}) => {
                             Some(ToolResultContent::error(format!("Tool skipped: {reason}")))
                         },
                         Ok(ToolDecision::Terminate {reason}) => {
-                            // No call of the batch runs.
                             let reason = AbortReason::tool_terminated(name.clone(), id.clone(), reason);
                             let current = PendingCall::Run { id, name, args };
                             let unanswered: Vec<PendingCall> = slots.into_iter().map(|slot| slot.into_aborted(&guard.stopped, &reason))
@@ -1741,19 +1719,6 @@ fn run_engine<'a, M: CompletionModel>(
                     slots.push(Slot::Gated { id, name, args, call, token, content, moved: false, started: false, cancelled, raw: false });
                 }
 
-                // Phase 2: run the calls that passed, together. Each
-                // call's own token stops just that call: its future is
-                // dropped even if the tool ignores the token. The run's
-                // cancellation fires them all and the batch runs on, so
-                // `Await` calls are waited for until the timeout passes.
-                //
-                // With a `RunControl`, a call to a backgroundable tool
-                // runs in a task of its own instead, with a token not
-                // tied to the run, so `RunControl::background_tool` can
-                // stop waiting for it without stopping it. Until then the
-                // engine stands in for the run: dropping or cancelling
-                // the call here fires the task's token. Every call the
-                // engine lets go of while it was moved lands in `moved_calls`.
                 let moved_calls: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
                 let moved_calls = &moved_calls;
                 let started: Vec<AtomicBool> = slots.iter().map(|_| AtomicBool::new(false)).collect();
@@ -1799,15 +1764,10 @@ fn run_engine<'a, M: CompletionModel>(
                                 let task_token = ctx.cancellation().clone();
                                 let (key, on_moved) = control.register_background(id.clone(), task_token.clone());
                                 let mut joined = tokio::spawn(task.run(ctx, key));
-                                // Whatever ends this wait (a result, a move,
-                                // `cancel_tool`, the run's abort dropping it),
-                                // the engine lets go of the call here.
                                 let _release = ReleaseOnDrop {
                                     control: &control, key, call_id: id, moved: moved_calls, task: joined.abort_handle(),
                                 };
                                 let moved = async {
-                                    // An error means the call finished
-                                    // (or was let go of) unmoved.
                                     if on_moved.await.is_err() {
                                         std::future::pending::<()>().await;
                                     }
@@ -1826,13 +1786,7 @@ fn run_engine<'a, M: CompletionModel>(
                             }.boxed());
                         }
                         Some(async move {
-                            // Updates sent once the call is over (it
-                            // returned, or its future was dropped) are
-                            // stale, even while the batch still runs.
                             let _close = CloseOnDrop(progress);
-                            // Cancelled after its gates but before its turn
-                            // to run came (a sibling's gate, a full batch):
-                            // the tool was never invoked.
                             if token.is_cancelled() {
                                 return (index, CallOutput::NotStarted);
                             }
@@ -1854,9 +1808,7 @@ fn run_engine<'a, M: CompletionModel>(
                     }
                     _ => None,
                 }).collect::<Vec<_>>();
-                // Only this batch's calls may report: progress from a call
-                // that already has its result (a task it left running) is
-                // stale and dropped, here and below.
+                // A `report` racing `ProgressSink::close` can still queue a stale update.
                 let running: HashSet<String> = slots
                     .iter()
                     .filter_map(|slot| match slot {
@@ -1865,9 +1817,6 @@ fn run_engine<'a, M: CompletionModel>(
                     })
                     .collect();
                 while progress_rx.try_recv().is_ok() {}
-                // Unordered, so a call that finishes frees its slot for
-                // the next one even while an earlier call still runs;
-                // each output carries its slot index.
                 let mut outputs = Vec::new();
                 let batch_end = {
                     let mut batch = std::pin::pin!(
@@ -1879,8 +1828,6 @@ fn run_engine<'a, M: CompletionModel>(
                     let mut timeout = std::pin::pin!(run_timeout(deadline));
                     let mut cancelled = false;
                     loop {
-                        // `yield` stays outside `select!`: the stream macro
-                        // does not rewrite it inside another macro.
                         let event = tokio::select! {
                             biased;
                             reason = &mut abort_fut, if !cancelled => BatchEvent::Abort(reason),
@@ -1905,8 +1852,6 @@ fn run_engine<'a, M: CompletionModel>(
                         }
                     }
                 };
-                // What arrived as the batch finished still goes out before
-                // the results.
                 while let Ok((call_id, progress)) = progress_rx.try_recv() {
                     if !running.contains(&call_id) {
                         continue;
@@ -1918,9 +1863,6 @@ fn run_engine<'a, M: CompletionModel>(
                     for mw in &config.middlewares { mw.on_chunk(&chunk).await; }
                     yield chunk;
                 }
-                // Every call the engine let go of while it was moved
-                // answers with its provisional result, here or in an
-                // abort: the tool goes on running either way.
                 let moved_calls = std::mem::take(&mut *moved_calls.lock().unwrap_or_else(|e| e.into_inner()));
                 for slot in &mut slots {
                     if let Slot::Gated { id, args, call, content, moved, .. } = slot
@@ -1947,14 +1889,11 @@ fn run_engine<'a, M: CompletionModel>(
                     let stopped = matches!(output, CallOutput::NotStarted | CallOutput::Cancelled | CallOutput::Awaited(_));
                     let returned = matches!(output, CallOutput::Finished(Ok(_)) | CallOutput::Awaited(Ok(_)));
                     *content = Some(match output {
-                        // Recorded with the moved calls above.
                         CallOutput::Moved => continue,
                         CallOutput::NotStarted | CallOutput::Cancelled if run_cancelled => continue,
                         CallOutput::NotStarted => guard.stopped.result(name, &EngineStop::CancelledBeforeRun),
                         CallOutput::Cancelled => guard.stopped.result(name, &EngineStop::CancelledWhileRunning),
                         CallOutput::Finished(Ok(content)) | CallOutput::Awaited(Ok(content)) => content,
-                        // Unreachable while the active set stays a subset
-                        // of the catalog; kept in-band all the same.
                         CallOutput::Finished(Err(ToolRegistryError::NotFound(_)))
                         | CallOutput::Awaited(Err(ToolRegistryError::NotFound(_))) => {
                             unavailable_tool(name, &ToolActivation::new(catalog.clone(), active_snapshot.clone()))
@@ -1976,9 +1915,6 @@ fn run_engine<'a, M: CompletionModel>(
                     return;
                 }
 
-                // Phase 3: `after` hooks and results, in the model's order.
-                // A deferred call has no result yet: it waits in the
-                // suspension, unless the run aborts first.
                 let mut held = Vec::new();
                 let mut answering = slots.into_iter();
                 while let Some(slot) = answering.next() {
@@ -1992,9 +1928,6 @@ fn run_engine<'a, M: CompletionModel>(
                             let content = content.unwrap_or_else(|| {
                                 ToolResultContent::error("Tool not run: no result was recorded")
                             });
-                            // Output-transform phase: every `_mut` runs before any
-                            // observer, so observers and the engine's emitted
-                            // `ToolResult` chunk all see the same mutated result.
                             let AfterHooks { content, aborted: abort_reason, transformed } = run_after_hooks(
                                 &guard, &call, &args, content, raw, HookRace::Open(&mut abort_fut),
                             ).await;
@@ -2024,8 +1957,6 @@ fn run_engine<'a, M: CompletionModel>(
                         }
                     };
 
-                    // Too late to cancel once the result is decided, before
-                    // anyone sees it.
                     if let Some(control) = &config.control { control.unregister_call(&id); }
                     if let Some(ledger) = &record { ledger.answered(&id, content.clone()); }
                     if moved {
@@ -2045,20 +1976,7 @@ fn run_engine<'a, M: CompletionModel>(
                 }
             }
 
-            // A gate deferred a call: the run suspends mid-step. The
-            // step's assistant message stays in the run's messages, its
-            // results go into the suspension instead (providers need them
-            // all in the one user message after it), and the inbox is not
-            // drained: the resumed run closes the step.
             if !deferred.is_empty() {
-                // The calls after the deferring batch never reached their
-                // gates and wait for the resume, except a call the run
-                // already rejected (malformed arguments), which a resume
-                // would run with the empty arguments that stand in for
-                // the ones the model failed to produce, and a call
-                // `cancel_tool` stopped, which the resumed run (with
-                // tokens of its own) would not know about. Both are
-                // answered now.
                 for call in pending {
                     let answer = match call {
                         PendingCall::Rejected { id, content } => Some((id, content, false)),
@@ -2119,8 +2037,6 @@ fn run_engine<'a, M: CompletionModel>(
                         }
                     })
                     .collect();
-                // The suspended calls run, if at all, in the resumed run,
-                // with tokens of their own.
                 guard.clear_calls();
                 let suspension = Suspension::new(run_id.clone(), step_id.clone(), calls);
                 let new_messages = run_msgs.finish();
@@ -2144,19 +2060,6 @@ fn run_engine<'a, M: CompletionModel>(
                 return;
             }
 
-            // Messages queued on the run's `RunControl` enter here, once
-            // every call of the turn is done: after the tool results, in
-            // arrival order, behind the real results of calls this run
-            // moved to the background. Aborts never get here, so they
-            // stay queued. The run takes background results until it
-            // ends (`RunGuard::close_background`), which hands those
-            // that came too late to the callback; the guard reports the
-            // ones it took once the run is over.
-            //
-            // A run does not take what it cannot answer: on the last
-            // step the cap allows, nothing is drained. The run ends as
-            // it would have, messages stay queued for the next run, and
-            // background results go to the callback as not delivered.
             let drained = if iteration + 1 >= config.max_iterations {
                 Drained::default()
             } else {
@@ -2173,12 +2076,6 @@ fn run_engine<'a, M: CompletionModel>(
             let inbound_blocks: Vec<UserBlock> =
                 inbound.into_iter().flat_map(|m| m.blocks).collect();
 
-            // Completion gate: a turn that ends without tool calls to run
-            // would finish the run, unless a middleware asks to continue
-            // with an injected user message. Aborts never get here, and
-            // neither does a turn that just took inbound blocks: the run
-            // goes on to answer them, and the gate runs once the model
-            // stops again with nothing queued.
             let mut continue_blocks = None;
             if inbound_blocks.is_empty()
                 && !matches!(finish_reason, FinishReason::ToolUse | FinishReason::Aborted(_))
@@ -2206,10 +2103,6 @@ fn run_engine<'a, M: CompletionModel>(
             }
             let continue_run = continue_blocks.is_some() || !inbound_blocks.is_empty();
 
-            // Tool results and injected blocks share one user message
-            // rather than two consecutive ones. After an empty turn (no
-            // assistant blocks) the injected message follows the previous
-            // user message directly; providers merge the two.
             let mut user_blocks = tools_result;
             user_blocks.extend(inbound_blocks);
             user_blocks.extend(continue_blocks.unwrap_or_default());
@@ -2396,8 +2289,6 @@ impl BackgroundTask {
         };
         match self.control.finish_background(key) {
             BackgroundEnd::Engine => {
-                // Not moved: the panic belongs to the run, as with any
-                // other tool.
                 if let Some(panic) = panic {
                     std::panic::resume_unwind(panic);
                 }
@@ -2835,7 +2726,6 @@ mod tests {
         let mut stream = run_chat(&model, vec![Message::user("hi")], &registry, config)
             .await
             .unwrap();
-        // Stop right after the tool ran: every middleware holds state.
         while let Some(chunk) = stream.next().await {
             if matches!(chunk.unwrap(), StreamChunk::ToolResult { .. }) {
                 break;
@@ -2871,8 +2761,7 @@ mod tests {
         );
         assert!(text.ends_with(r#"{"INVALID_JSON":"{\"a\":"}"#), "{text}");
 
-        // Multi-byte chars straddling the cap must not split.
-        let long = "é".repeat(MALFORMED_RAW_ECHO_BYTES);
+        let long = format!("a{}", "é".repeat(MALFORMED_RAW_ECHO_BYTES));
         let capped = malformed_args_result("t", &long, "EOF");
         let ailoop_core::ToolResultBlock::Text { text } = &capped.blocks[0] else {
             panic!("expected a text block");
@@ -2917,8 +2806,6 @@ mod tests {
                 model: None,
             },
         ];
-        // Turn 2 just ends the run; we only care about the assistant
-        // turn that issued the tool call.
         let turn2 = vec![StreamChunk::TurnFinished {
             reason: FinishReason::EndTurn,
             usage: Usage::default(),
@@ -3653,7 +3540,6 @@ mod tests {
         )
         .await
         .expect("run_chat should start");
-        // Poll until the tool has started, then drop the stream.
         loop {
             tokio::select! {
                 biased;
