@@ -41,8 +41,8 @@ decoupled from any single vendor.
 
 ```toml
 [dependencies]
-ailoop = "1.0.0-rc.7"
-ailoop-anthropic = "1.0.0-rc.7"
+ailoop = "1.0.0-rc.8"
+ailoop-anthropic = "1.0.0-rc.8"
 tokio = { version = "1", features = ["full"] }
 ```
 

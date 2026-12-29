@@ -21,9 +21,9 @@ Current MVP scope (1.0):
 
 ```toml
 [dependencies]
-ailoop = "1.0.0-rc.1"
-ailoop-anthropic = "1.0.0-rc.1"
-ailoop-mcp = "1.0.0-rc.1"
+ailoop = "1.0.0-rc.8"
+ailoop-anthropic = "1.0.0-rc.8"
+ailoop-mcp = "1.0.0-rc.8"
 ```
 
 ## Lifetime of the server
