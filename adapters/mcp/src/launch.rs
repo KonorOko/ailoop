@@ -6,11 +6,18 @@ use tokio::process::Command;
 
 /// Spawn `command` as the server process behind a stdio transport.
 ///
-/// On Windows, the server and whatever it starts run in a job object that
-/// is terminated when this process ends, also when it is killed, and when
-/// the transport has to kill the server. A process without a console starts
-/// the server without a console window; a process with one shares it, so the
-/// server's stderr and `Ctrl+C` behave as in any child process.
+/// On Windows, the server and whatever it starts run in a job object, which
+/// no process can leave: starting one with `CREATE_BREAKAWAY_FROM_JOB`
+/// fails with "access denied". The whole job is terminated when this
+/// process ends, also when it is killed; when the transport is dropped
+/// without being closed; and when it is closed and the job is not empty 3
+/// seconds after the server's stdin closed. An empty job is what closing
+/// waits for, so a server that exits in time does not save the processes it
+/// leaves behind.
+///
+/// Also on Windows, a process without a console starts the server without a
+/// console window; a process with one shares it, so the server's stderr and
+/// `Ctrl+C` behave as in any child process.
 ///
 /// Elsewhere the server stays in this process's group, so it receives the
 /// terminal's `Ctrl+C`: that is why the process tree cleanup of `rmcp`,

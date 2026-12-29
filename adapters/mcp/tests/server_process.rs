@@ -269,16 +269,23 @@ async fn helper_app() {
     exit_when_abandoned(link).await;
 }
 
+/// Runs the app without a console, as a windowed app runs.
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x8;
+
+/// Runs the app with a console of its own, as a terminal app has one. Its
+/// window shows up while the app runs.
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x10;
+
 #[cfg(windows)]
 struct App(std::process::Child);
 
 #[cfg(windows)]
 impl App {
-    /// Start [`helper_app`] without a console, as a windowed app runs.
-    fn start(launch: Launch, test_address: &str) -> Self {
+    /// Start [`helper_app`] with `console`, one of the creation flags above.
+    fn start(launch: Launch, console: u32, test_address: &str) -> Self {
         use std::os::windows::process::CommandExt;
-
-        const DETACHED_PROCESS: u32 = 0x8;
 
         let mut command = std::process::Command::new(this_executable());
         command
@@ -286,7 +293,7 @@ impl App {
             .env(TEST_ADDRESS, test_address)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .creation_flags(DETACHED_PROCESS);
+            .creation_flags(console);
         if matches!(launch, Launch::ThroughLauncher) {
             command.env(APP_USES_LAUNCHER, "1");
         }
@@ -311,7 +318,7 @@ impl Drop for App {
 #[cfg(windows)]
 async fn assert_windowless_server_dies_with_its_app(launch: Launch) {
     let home = Home::open();
-    let mut app = App::start(launch, &home.address);
+    let mut app = App::start(launch, DETACHED_PROCESS, &home.address);
     let mut server = home.next_caller().await;
     let connected = home.next_caller().await;
     assert_eq!(connected.name, APP, "the server calls in before the app");
@@ -332,6 +339,17 @@ async fn server_of_an_app_without_console_has_no_window_and_dies_with_the_app() 
 #[tokio::test]
 async fn launched_server_of_an_app_without_console_has_no_window_and_dies_with_the_app() {
     assert_windowless_server_dies_with_its_app(Launch::ThroughLauncher).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn server_of_an_app_with_a_console_shares_it() {
+    let home = Home::open();
+    let _app = App::start(Launch::Direct, CREATE_NEW_CONSOLE, &home.address);
+
+    let server = home.next_caller().await;
+
+    assert_eq!(server.name, SERVER_WITH_WINDOW);
 }
 
 async fn assert_server_lasts_as_long_as_a_tool(launch: Launch) {
