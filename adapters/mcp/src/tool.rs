@@ -3,12 +3,11 @@ use std::sync::Arc;
 use ailoop_core::{ToolDefinition, ToolResultContent};
 use ailoop_tools::{ToolContext, ToolDyn};
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, Content, Meta, NumberOrString,
-    ProgressToken, RawContent, ServerResult,
+    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService, ServiceError};
 
-use crate::progress::ProgressRouter;
+use crate::progress::{ProgressRouter, token_key};
 
 /// `ToolDyn` wrapper around a single tool exposed by an MCP server.
 ///
@@ -69,25 +68,18 @@ impl ToolDyn for McpTool {
         // the tool takes no inputs) are sent without `arguments`, which
         // matches the MCP semantics for "no args".
 
-        // Unique across runs sharing this connection: call ids come from
-        // the provider and only need to be unique within a run.
-        let token = format!("{}:{}", ctx.run_id(), ctx.call_id());
-        let _routed = self
-            .progress
-            .register(token.clone(), ctx.progress_sink().clone());
-        // rmcp stamps every request with a progress token of its own,
-        // which overrides one set in the params' `_meta`; `options.meta`
-        // is applied after it, so ours is the one the server sees.
-        let mut options = PeerRequestOptions::no_options();
-        options.meta = Some(Meta::with_progress_token(ProgressToken(
-            NumberOrString::String(token.into()),
-        )));
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(req));
         let result = async {
+            let sending = self.progress.hold_delivery().await;
             let handle = self
                 .client
-                .send_request_with_option(request, options)
+                .send_request_with_option(request, PeerRequestOptions::no_options())
                 .await?;
+            let _routed = self.progress.register(
+                token_key(&handle.progress_token),
+                ctx.progress_sink().clone(),
+            );
+            drop(sending);
             match handle.await_response().await? {
                 ServerResult::CallToolResult(result) => Ok(result),
                 _ => Err(ServiceError::UnexpectedResponse),
@@ -112,26 +104,27 @@ impl ToolDyn for McpTool {
 /// Concatenate every text block in `content` and replace non-text
 /// blocks with short placeholders so the model still sees the
 /// structure even when binary data is involved.
-pub(crate) fn stringify_content(content: &[Content]) -> String {
+pub(crate) fn stringify_content(content: &[ContentBlock]) -> String {
     let mut buf = String::new();
     for (i, c) in content.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        match &c.raw {
-            RawContent::Text(t) => buf.push_str(&t.text),
-            RawContent::Image(img) => buf.push_str(&format!(
+        match c {
+            ContentBlock::Text(t) => buf.push_str(&t.text),
+            ContentBlock::Image(img) => buf.push_str(&format!(
                 "[image: {} base64 chars, {}]",
                 img.data.len(),
                 img.mime_type
             )),
-            RawContent::Audio(a) => buf.push_str(&format!(
+            ContentBlock::Audio(a) => buf.push_str(&format!(
                 "[audio: {} base64 chars, {}]",
                 a.data.len(),
                 a.mime_type
             )),
-            RawContent::Resource(_) => buf.push_str("[embedded resource]"),
-            RawContent::ResourceLink(r) => buf.push_str(&format!("[resource: {}]", r.uri)),
+            ContentBlock::Resource(_) => buf.push_str("[embedded resource]"),
+            ContentBlock::ResourceLink(r) => buf.push_str(&format!("[resource: {}]", r.uri)),
+            _ => buf.push_str("[unsupported content]"),
         }
     }
     buf
@@ -140,27 +133,13 @@ pub(crate) fn stringify_content(content: &[Content]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::{RawImageContent, RawTextContent};
 
-    fn text(s: &str) -> Content {
-        Content {
-            raw: RawContent::Text(RawTextContent {
-                text: s.into(),
-                meta: None,
-            }),
-            annotations: None,
-        }
+    fn text(s: &str) -> ContentBlock {
+        ContentBlock::text(s)
     }
 
-    fn image(data: &str, mime: &str) -> Content {
-        Content {
-            raw: RawContent::Image(RawImageContent {
-                data: data.into(),
-                mime_type: mime.into(),
-                meta: None,
-            }),
-            annotations: None,
-        }
+    fn image(data: &str, mime: &str) -> ContentBlock {
+        ContentBlock::image(data, mime)
     }
 
     #[test]
@@ -193,15 +172,13 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
-        ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
             let token = context.meta.get_progress_token().expect("a progress token");
             let mut update = rmcp::model::ProgressNotificationParam::new(token, 1.0);
             update.total = Some(2.0);
             context.peer.notify_progress(update).await.expect("notify");
             self.release.notified().await;
-            Ok(rmcp::model::CallToolResult::success(vec![Content::text(
-                "done",
-            )]))
+            Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
         }
     }
 
