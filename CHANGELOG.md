@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.0.0-rc.8] — 2026-12-29
+
 This release adds a provider-agnostic error kind, a model with its type
 erased, and control over what happens when a tool call is cut short.
 `ailoop-openai` is published for the first time: it talks to OpenAI,
@@ -2811,7 +2813,8 @@ workspace-wide API audit (closed 2026-05-10).
 - Other providers (OpenAI public, Bedrock, Vertex, local engines)
   are not implemented.
 
-[Unreleased]: https://github.com/KonorOko/ailoop/compare/v1.0.0-rc.7...HEAD
+[Unreleased]: https://github.com/KonorOko/ailoop/compare/v1.0.0-rc.8...HEAD
+[1.0.0-rc.8]: https://github.com/KonorOko/ailoop/releases/tag/v1.0.0-rc.8
 [1.0.0-rc.7]: https://github.com/KonorOko/ailoop/releases/tag/v1.0.0-rc.7
 [1.0.0-rc.6]: https://github.com/KonorOko/ailoop/releases/tag/v1.0.0-rc.6
 [1.0.0-rc.5]: https://github.com/KonorOko/ailoop/releases/tag/v1.0.0-rc.5

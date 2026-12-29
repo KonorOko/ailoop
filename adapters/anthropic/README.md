@@ -19,8 +19,8 @@ event model, with support for:
 
 ```toml
 [dependencies]
-ailoop = "1.0.0-rc.1"
-ailoop-anthropic = "1.0.0-rc.1"
+ailoop = "1.0.0-rc.8"
+ailoop-anthropic = "1.0.0-rc.8"
 ```
 
 ```rust,no_run

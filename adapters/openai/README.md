@@ -27,8 +27,8 @@ has the migration guide.
 
 ```toml
 [dependencies]
-ailoop = "1.0.0-rc.7"
-ailoop-openai = "1.0.0-rc.7"
+ailoop = "1.0.0-rc.8"
+ailoop-openai = "1.0.0-rc.8"
 ```
 
 ```rust
