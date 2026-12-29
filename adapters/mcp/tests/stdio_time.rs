@@ -96,7 +96,9 @@ async fn invalid_args_surface_as_tool_error_not_engine_error() {
         .find(|t| t.tool_definition().name.contains("current_time"))
         .expect("get_current_time tool");
 
-    // Missing required `timezone` argument.
-    let result = tool.call(json!({}), &ToolContext::detached()).await;
+    // Not a timezone the server knows.
+    let result = tool
+        .call(json!({"timezone": "Not/AZone"}), &ToolContext::detached())
+        .await;
     assert!(result.is_error, "expected is_error=true, got {:?}", result);
 }

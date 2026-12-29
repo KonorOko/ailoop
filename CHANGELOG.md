@@ -58,6 +58,12 @@ and this project adheres to
   `Background tool call cancelled by the caller; it may have partly
   completed`, with `cancelled` unset.
 
+- `ailoop-mcp`: the progress an MCP server reports reaches the call again.
+  With `rmcp` 1.8 or later, which is what a new project resolved to, the
+  `progressToken` the adapter chose was overwritten before the request was
+  sent, so every `ToolProgress` of an MCP tool was dropped without a
+  warning. The adapter now uses the token that is actually sent.
+
 ### Added
 
 - `ReasoningEffort::XHigh` and `ReasoningEffort::Max`. On adaptive
@@ -161,6 +167,13 @@ and this project adheres to
   answers 404, which means it has no model list at that URL. A list that
   says there are more pages but gives no cursor, or repeats one, is
   `AnthropicError::Json`.
+
+- `ailoop-mcp`: `McpConnection::discover_tools` lists the server's tools
+  like `list_tools`, in the same order, with what the server says about
+  each. A `DiscoveredTool` (`#[non_exhaustive]`) has the `tool` to
+  register, its `name` at the server, its `title` and its
+  `read_only_hint` (`None` when the server did not say). The title and
+  the hint are the server's claims, not a guarantee.
 
 ### Changed (BREAKING)
 
@@ -347,6 +360,31 @@ and this project adheres to
   have decimals. Existing tools change without touching their code, so
   anything that compares or stores the schema, such as a snapshot test,
   sees the difference.
+
+- `ailoop-mcp`: on Windows, the MCP server and every process it starts end
+  with the application, also when it is killed; before, a server that did
+  not exit when its stdin closed was left running. Closing the connection
+  also ends every process the server started that is still running 3
+  seconds later, even if the server has already exited by itself and even
+  if the process is detached, such as a daemon or a browser it opened;
+  before, those survived. The server cannot exempt a process: starting one
+  with `CREATE_BREAKAWAY_FROM_JOB` now fails with "access denied" (error
+  5), where before it worked if the application's own job allowed it.
+- `ailoop-mcp`: on Windows, an application without a console no longer gets
+  a console window when it starts a server. With a console, the server
+  shares it, as before.
+- `ailoop-mcp`: on macOS and Linux, a server that is still running 3
+  seconds after its stdin is closed gets a `SIGTERM` and up to 3 more
+  seconds before it is killed. Before, it was killed after the first 3.
+- `ailoop-mcp` uses `rmcp` 3.17 (was 1.6). No `rmcp` type is part of the
+  public API, and the protocol version offered in `initialize` is still
+  `2025-11-25`. It brings two limits: a response in a line of more than
+  16 MiB fails its request with an error, and so do `list_tools` and
+  `discover_tools` when the server's list has more than 64 pages.
+- `ailoop-mcp`: with `rmcp` 3.17, `connect` fails with
+  `McpError::Service` when the server answers `initialize` with a protocol
+  version `rmcp` does not know, such as `2024-10-07` or a draft. Before,
+  it connected.
 
 ### Migration
 

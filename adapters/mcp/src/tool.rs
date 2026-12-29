@@ -3,12 +3,11 @@ use std::sync::Arc;
 use ailoop_core::{ToolDefinition, ToolResultContent};
 use ailoop_tools::{ToolContext, ToolDyn};
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, ClientRequest, Content, Meta, NumberOrString,
-    ProgressToken, RawContent, ServerResult,
+    CallToolRequest, CallToolRequestParams, ClientRequest, ContentBlock, ServerResult,
 };
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService, ServiceError};
 
-use crate::progress::ProgressRouter;
+use crate::progress::{ProgressRouter, token_key};
 
 /// `ToolDyn` wrapper around a single tool exposed by an MCP server.
 ///
@@ -69,25 +68,17 @@ impl ToolDyn for McpTool {
         // the tool takes no inputs) are sent without `arguments`, which
         // matches the MCP semantics for "no args".
 
-        // Unique across runs sharing this connection: call ids come from
-        // the provider and only need to be unique within a run.
-        let token = format!("{}:{}", ctx.run_id(), ctx.call_id());
-        let _routed = self
-            .progress
-            .register(token.clone(), ctx.progress_sink().clone());
-        // rmcp stamps every request with a progress token of its own,
-        // which overrides one set in the params' `_meta`; `options.meta`
-        // is applied after it, so ours is the one the server sees.
-        let mut options = PeerRequestOptions::no_options();
-        options.meta = Some(Meta::with_progress_token(ProgressToken(
-            NumberOrString::String(token.into()),
-        )));
         let request = ClientRequest::CallToolRequest(CallToolRequest::new(req));
         let result = async {
+            let sending = self.progress.hold_delivery().await;
             let handle = self
                 .client
-                .send_request_with_option(request, options)
+                .send_request_with_option(request, PeerRequestOptions::no_options())
                 .await?;
+            let _routed = sending.register(
+                token_key(&handle.progress_token),
+                ctx.progress_sink().clone(),
+            );
             match handle.await_response().await? {
                 ServerResult::CallToolResult(result) => Ok(result),
                 _ => Err(ServiceError::UnexpectedResponse),
@@ -112,26 +103,27 @@ impl ToolDyn for McpTool {
 /// Concatenate every text block in `content` and replace non-text
 /// blocks with short placeholders so the model still sees the
 /// structure even when binary data is involved.
-pub(crate) fn stringify_content(content: &[Content]) -> String {
+pub(crate) fn stringify_content(content: &[ContentBlock]) -> String {
     let mut buf = String::new();
     for (i, c) in content.iter().enumerate() {
         if i > 0 {
             buf.push('\n');
         }
-        match &c.raw {
-            RawContent::Text(t) => buf.push_str(&t.text),
-            RawContent::Image(img) => buf.push_str(&format!(
+        match c {
+            ContentBlock::Text(t) => buf.push_str(&t.text),
+            ContentBlock::Image(img) => buf.push_str(&format!(
                 "[image: {} base64 chars, {}]",
                 img.data.len(),
                 img.mime_type
             )),
-            RawContent::Audio(a) => buf.push_str(&format!(
+            ContentBlock::Audio(a) => buf.push_str(&format!(
                 "[audio: {} base64 chars, {}]",
                 a.data.len(),
                 a.mime_type
             )),
-            RawContent::Resource(_) => buf.push_str("[embedded resource]"),
-            RawContent::ResourceLink(r) => buf.push_str(&format!("[resource: {}]", r.uri)),
+            ContentBlock::Resource(_) => buf.push_str("[embedded resource]"),
+            ContentBlock::ResourceLink(r) => buf.push_str(&format!("[resource: {}]", r.uri)),
+            _ => buf.push_str("[unsupported content]"),
         }
     }
     buf
@@ -139,28 +131,17 @@ pub(crate) fn stringify_content(content: &[Content]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use rmcp::model::{RawImageContent, RawTextContent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Poll;
 
-    fn text(s: &str) -> Content {
-        Content {
-            raw: RawContent::Text(RawTextContent {
-                text: s.into(),
-                meta: None,
-            }),
-            annotations: None,
-        }
+    use super::*;
+
+    fn text(s: &str) -> ContentBlock {
+        ContentBlock::text(s)
     }
 
-    fn image(data: &str, mime: &str) -> Content {
-        Content {
-            raw: RawContent::Image(RawImageContent {
-                data: data.into(),
-                mime_type: mime.into(),
-                meta: None,
-            }),
-            annotations: None,
-        }
+    fn image(data: &str, mime: &str) -> ContentBlock {
+        ContentBlock::image(data, mime)
     }
 
     #[test]
@@ -193,27 +174,37 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             context: rmcp::service::RequestContext<rmcp::RoleServer>,
-        ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
             let token = context.meta.get_progress_token().expect("a progress token");
             let mut update = rmcp::model::ProgressNotificationParam::new(token, 1.0);
             update.total = Some(2.0);
             context.peer.notify_progress(update).await.expect("notify");
             self.release.notified().await;
-            Ok(rmcp::model::CallToolResult::success(vec![Content::text(
-                "done",
-            )]))
+            Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
         }
     }
 
-    #[tokio::test]
-    async fn server_progress_reaches_the_call() {
+    /// Counts the `tools/call` requests that reach it.
+    struct CountingServer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl rmcp::ServerHandler for CountingServer {
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(rmcp::model::CallToolResult::success(vec![ContentBlock::text("done")]).into())
+        }
+    }
+
+    /// A tool of an in-process `server`.
+    async fn connect_in_process(server: impl rmcp::ServerHandler) -> McpTool {
         use rmcp::ServiceExt;
 
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let server = ReportingServer {
-            release: release.clone(),
-        };
         tokio::spawn(async move {
             let running = server.serve(server_io).await.expect("server handshake");
             running.waiting().await.expect("server task");
@@ -224,14 +215,23 @@ mod tests {
             .serve(client_io)
             .await
             .expect("client handshake");
-        let tool = McpTool {
+        McpTool {
             client: Arc::new(client),
             progress,
             name_for_engine: "mcp__test__work".into(),
             name_at_server: "work".into(),
             definition: ToolDefinition::new("mcp__test__work", "", serde_json::json!({}), vec![]),
             backgroundable: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn server_progress_reaches_the_call() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tool = connect_in_process(ReportingServer {
+            release: release.clone(),
+        })
+        .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let ctx = ToolContext::detached()
@@ -253,5 +253,41 @@ mod tests {
         release.notify_one();
         let result = call.await.expect("call task");
         assert!(!result.is_error);
+    }
+
+    /// A queued delivery holds back new [`ProgressRouter::hold_delivery`]
+    /// calls, so a call that takes it before sending cannot send yet.
+    #[tokio::test]
+    async fn a_call_holds_delivery_before_it_sends() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tool = connect_in_process(CountingServer {
+            calls: calls.clone(),
+        })
+        .await;
+        let router = tool.progress.clone();
+
+        let earlier_call = router.hold_delivery().await;
+        let update = rmcp::model::ProgressNotificationParam::new(
+            rmcp::model::ProgressToken(rmcp::model::NumberOrString::Number(0)),
+            1.0,
+        );
+        let mut delivery = std::pin::pin!(router.deliver(update));
+        let first_poll = std::future::poll_fn(|cx| Poll::Ready(delivery.as_mut().poll(cx))).await;
+        assert!(first_poll.is_pending(), "queued behind the earlier call");
+
+        let call = tokio::spawn(async move {
+            tool.call(serde_json::json!({}), &ToolContext::detached())
+                .await
+        });
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "sent before holding");
+
+        drop(earlier_call);
+        delivery.await;
+        let result = call.await.expect("call task");
+        assert!(!result.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
