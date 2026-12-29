@@ -50,7 +50,6 @@ async fn run_returns_final_text_for_text_only_turn() {
     assert_eq!(outcome.usage.input_tokens, 5);
     assert_eq!(outcome.usage.output_tokens, 7);
 
-    // History must contain the user input and the assistant turn.
     let assistant_text: Option<String> = chat.messages().iter().rev().find_map(|m| match m {
         Message::Assistant { blocks } => {
             let mut s = String::new();
@@ -159,15 +158,6 @@ async fn run_returns_ok_with_aborted_finish_reason_on_timeout() {
         }
     }
 
-    // Inject a timeout via a passthrough middleware that mutates
-    // `RunConfig` is not the public API; the public API for run-level
-    // timeout lives on `RunConfig` and is set by the engine caller. The
-    // builder doesn't expose it yet, so we exercise it through the
-    // engine-facing surface — `Conversation::run` is still the target,
-    // we just confirm its abort semantics by running with a tiny
-    // ScriptedModel turn that triggers an immediate Aborted via
-    // HookAction::Terminate. The blocking model + cancellation path is
-    // covered in `reliability.rs`.
     use ailoop_core::{ChatMiddleware, HookAction};
 
     struct AbortingMw;
@@ -186,8 +176,6 @@ async fn run_returns_ok_with_aborted_finish_reason_on_timeout() {
         .build()
         .expect("build");
 
-    // Sanity: the BlockingModel struct exists for documentation only;
-    // suppress dead-code warnings.
     let _ = std::marker::PhantomData::<BlockingModel>;
 
     let outcome = chat.run("hi").await.expect("aborted run is not Err");
@@ -213,11 +201,6 @@ async fn run_returns_ok_with_aborted_finish_reason_on_timeout() {
 /// before any assistant content.
 #[tokio::test]
 async fn run_drains_pre_run_history_compacted_without_clobbering_outcome() {
-    // Pre-seed enough history to overflow the default builder budget so
-    // the pre-run `HistoryCompacted` fires; then
-    // run a normal turn. `Conversation::run` must consume every chunk,
-    // not just the first one, and still surface the engine's
-    // RunFinished as the outcome.
     let model = ScriptedModel::new([vec![
         StreamChunk::TextDelta { delta: "ok".into() },
         StreamChunk::TurnFinished {
@@ -233,8 +216,6 @@ async fn run_drains_pre_run_history_compacted_without_clobbering_outcome() {
         .build()
         .expect("build");
 
-    // 460 (CharTokenizer = len()/4) is a deliberately low budget for
-    // this test. Stuff enough text to overshoot it.
     let big = "x".repeat(200);
     for _ in 0..15 {
         chat.push_message(Message::user(big.clone()));
@@ -245,6 +226,10 @@ async fn run_drains_pre_run_history_compacted_without_clobbering_outcome() {
 
     assert_eq!(outcome.final_text.as_deref(), Some("ok"));
     assert!(matches!(outcome.finish_reason, FinishReason::EndTurn));
+    assert!(
+        chat.messages().len() < 32,
+        "the seeded history overflows the budget, so the run compacts it first"
+    );
 }
 
 /// `Conversation::run` is `&mut self` and extends history exactly once
@@ -284,7 +269,6 @@ async fn run_extends_history_exactly_once_per_call() {
 
     assert_eq!(outcome.final_text.as_deref(), Some("second"));
 
-    // Two user inputs + two assistant replies = 4 messages total.
     let history = chat.messages();
     let user_count = history
         .iter()
@@ -300,8 +284,5 @@ async fn run_extends_history_exactly_once_per_call() {
         "expected 2 assistant messages, got {history:?}"
     );
 
-    // `_` to silence unused-import warnings for `CancellationToken` —
-    // this test does not exercise it but we keep the import grouped
-    // with the rest for symmetry with `reliability.rs`.
     let _ = CancellationToken::new();
 }

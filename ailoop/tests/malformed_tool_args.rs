@@ -139,7 +139,6 @@ async fn malformed_call_is_not_executed_and_answered_with_error() {
 
     let outcome = chat.run("go").await.expect("run");
 
-    // The run went on to the next turn.
     assert!(
         matches!(outcome.finish_reason, FinishReason::EndTurn),
         "unexpected finish: {:?}",
@@ -147,7 +146,6 @@ async fn malformed_call_is_not_executed_and_answered_with_error() {
     );
     assert_eq!(outcome.final_text.as_deref(), Some("retrying later"));
 
-    // Nothing ran and no tool hook fired.
     assert!(calls.lock().unwrap().is_empty(), "tool must not run");
     assert!(
         spy.hooks.lock().unwrap().is_empty(),
@@ -155,7 +153,6 @@ async fn malformed_call_is_not_executed_and_answered_with_error() {
         spy.hooks.lock().unwrap()
     );
 
-    // The synthesized error reached on_chunk.
     let results = spy.results.lock().unwrap();
     assert_eq!(results.len(), 1);
     let (call_id, content) = &results[0];
@@ -169,8 +166,6 @@ async fn malformed_call_is_not_executed_and_answered_with_error() {
     let wrapper: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(wrapper, json!({ "INVALID_JSON": raw }));
 
-    // History: tool_use with `{}` paired with its error tool_result,
-    // then the follow-up assistant turn.
     let msgs = &outcome.new_messages;
     assert_eq!(msgs.len(), 3, "{msgs:?}");
     match &msgs[0] {

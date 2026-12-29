@@ -201,13 +201,10 @@ async fn gate_failing_once_continues_within_the_same_run() {
     assert!(matches!(new_messages[2], Message::Assistant { .. }));
     assert_eq!(gate.calls(), 2);
 
-    // The injected message reaches the model on the continuation turn.
     let requests = requests.0.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].last().is_some_and(is_injected));
 
-    // The step that asked to continue already reports the injected
-    // message, like it reports its tool results.
     let first_step = chunks.iter().find_map(|c| match c {
         StreamChunk::StepFinished {
             iteration: 0,
@@ -216,7 +213,10 @@ async fn gate_failing_once_continues_within_the_same_run() {
         } => Some(new_messages_so_far.clone()),
         _ => None,
     });
-    assert!(first_step.unwrap().last().is_some_and(is_injected));
+    assert!(
+        first_step.unwrap().last().is_some_and(is_injected),
+        "the step that asked to continue already reports the injected message"
+    );
 }
 
 #[tokio::test]
@@ -258,7 +258,6 @@ async fn gate_that_never_passes_stops_at_max_iterations() {
     ));
     assert_eq!(usage.input_tokens, 3);
     assert_eq!(gate.calls(), 3);
-    // Every assistant turn is followed by the gate's message.
     assert_eq!(new_messages.len(), 6);
     assert!(new_messages.iter().skip(1).step_by(2).all(is_injected));
 }
@@ -323,8 +322,11 @@ async fn first_continue_wins_and_later_gates_are_skipped() {
     assert!(matches!(reason, FinishReason::EndTurn));
     assert_eq!(new_messages.len(), 3);
     assert_eq!(first.calls(), 2);
-    // Skipped on the first turn end, asked on the second.
-    assert_eq!(second.calls(), 1);
+    assert_eq!(
+        second.calls(),
+        1,
+        "skipped on the first turn end, asked on the second"
+    );
 }
 
 #[tokio::test]

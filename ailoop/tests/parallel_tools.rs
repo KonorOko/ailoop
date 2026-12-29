@@ -373,8 +373,6 @@ async fn cancel_tool_in_a_batch_stops_only_that_call() {
         trace: trace.clone(),
         cancel: Some((control.clone(), "t1")),
     });
-    // Bounded, so a cancel that no longer lands fails instead of
-    // hanging for the tool's full minute.
     let chunks = tokio::time::timeout(
         Duration::from_secs(5),
         run(
@@ -386,7 +384,7 @@ async fn cancel_tool_in_a_batch_stops_only_that_call() {
         ),
     )
     .await
-    .expect("the cancelled call stops");
+    .expect("the cancel did not reach the call, which runs for a full minute");
 
     assert_eq!(
         result_text(&chunks, "t1").as_deref(),

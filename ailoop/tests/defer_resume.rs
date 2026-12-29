@@ -557,7 +557,6 @@ async fn dropped_resume_keeps_the_suspension() {
         .resume_stream([("t1".into(), ResumeDecision::Approve)], RunOptions::new())
         .await
         .expect("starts");
-    // Drop it mid-run, once the resumed step has closed.
     while let Some(chunk) = stream.next().await {
         if matches!(chunk.expect("no error"), StreamChunk::StepFinished { .. }) {
             break;
@@ -568,7 +567,6 @@ async fn dropped_resume_keeps_the_suspension() {
     assert_eq!(s.delete.calls(), 1);
     assert!(s.chat.suspension().is_some());
     assert_eq!(s.chat.messages(), suspended.as_slice());
-    // The call that ran is answered in the suspension put back.
     assert_eq!(states(&s.chat), [("t1".into(), "answered")]);
     s.chat.resume([]).await.expect("resumes again");
     assert_eq!(s.delete.calls(), 1);
