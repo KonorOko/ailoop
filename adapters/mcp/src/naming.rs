@@ -72,7 +72,6 @@ mod tests {
 
     #[test]
     fn sanitizes_invalid_characters() {
-        // `.` and `:` are not in the Anthropic allowed set; both go to `_`.
         assert_eq!(compose("svc.x", "do:thing"), "mcp__svc_x__do_thing");
     }
 
@@ -81,7 +80,6 @@ mod tests {
         let huge = "a".repeat(200);
         let composed = compose("time", &huge);
         assert_eq!(composed.len(), MAX_TOOL_NAME_LEN);
-        // Suffix is `_xxxx` (underscore + 4 hex).
         let suffix = &composed[composed.len() - 5..];
         assert!(suffix.starts_with('_'));
         assert!(suffix[1..].chars().all(|c| c.is_ascii_hexdigit()));
@@ -97,8 +95,6 @@ mod tests {
 
     #[test]
     fn truncation_disambiguates_distinct_inputs() {
-        // Two long names sharing a long common prefix would collide
-        // under naive truncation; the FNV hash separates them.
         let common = "z".repeat(100);
         let a = format!("{common}__alpha");
         let b = format!("{common}__beta");
@@ -108,8 +104,8 @@ mod tests {
     #[test]
     fn output_always_within_anthropic_charset() {
         for input in [
-            ("时间", "tool"),                 // non-ASCII server
-            ("ok", "weird name with spaces"), // spaces
+            ("时间", "tool"),
+            ("ok", "weird name with spaces"),
             ("ok", "with/slash"),
             ("ok", "with.dot"),
         ] {
